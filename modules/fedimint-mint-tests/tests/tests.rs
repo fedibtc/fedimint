@@ -1,13 +1,16 @@
+use std::cell::Cell;
+use std::path::Path;
 use std::time::Duration;
 
-use assert_matches::assert_matches;
 use bls12_381::G1Affine;
-use fedimint_client::ClientHandleArc;
 use fedimint_client::backup::{ClientBackup, Metadata};
+use fedimint_client::secret::{PlainRootSecretStrategy, RootSecretStrategy};
 use fedimint_client::transaction::{ClientInput, ClientInputBundle, TransactionBuilder};
+use fedimint_client::{Client, ClientHandleArc, RootSecret};
 use fedimint_client_module::ClientModule;
 use fedimint_core::core::OperationId;
-use fedimint_core::db::IDatabaseTransactionOpsCoreTyped;
+use fedimint_core::db::mem_impl::{MemDatabase, MemTransaction};
+use fedimint_core::db::{DatabaseResult, IDatabaseTransactionOpsCoreTyped, IRawDatabase};
 use fedimint_core::module::{AmountUnit, Amounts};
 use fedimint_core::task::sleep_in_test;
 use fedimint_core::util::NextOrPending;
@@ -19,16 +22,16 @@ use fedimint_mint_client::api::MintFederationApi;
 use fedimint_mint_client::client_db::{NextECashNoteIndexKey, NoteKey};
 use fedimint_mint_client::{
     MintClientInit, MintClientModule, Note, OOBNotes, ReissueExternalNotesState,
-    SelectNotesWithAtleastAmount, SelectNotesWithExactAmount, SpendOOBState,
-    SpendableNoteUndecoded,
+    SelectNotesWithAtleastAmount, SpendOOBState, SpendableNoteUndecoded,
 };
 use fedimint_mint_common::{MintInput, MintInputV0, Nonce};
 use fedimint_mint_server::MintInit;
 use fedimint_testing::fixtures::{Fixtures, TIMEOUT};
-use futures::StreamExt;
+use futures::future::BoxFuture;
+use futures::{FutureExt, StreamExt};
 use secp256k1::Keypair;
 use serde::{Deserialize, Serialize};
-use tracing::{debug, info};
+use tracing::{Instrument, debug, info};
 
 const EXPECTED_MAXIMUM_FEE: Amount = Amount::from_sats(20);
 
@@ -521,6 +524,32 @@ async fn error_zero_value_oob_receive() -> anyhow::Result<()> {
     Ok(())
 }
 
+// Run a competing writer immediately after the repair opens its first
+// snapshot. A task-local hook leaves background client transactions alone.
+tokio::task_local! {
+    static AFTER_REPAIR_SNAPSHOT: Cell<Option<BoxFuture<'static, ()>>>;
+}
+
+#[derive(Debug, Default)]
+struct RepairTestDatabase(MemDatabase);
+
+#[async_trait::async_trait]
+impl IRawDatabase for RepairTestDatabase {
+    type Transaction<'a> = MemTransaction<'a>;
+
+    async fn begin_transaction(&self) -> MemTransaction<'_> {
+        let tx = self.0.begin_transaction().await;
+        if let Ok(Some(write)) = AFTER_REPAIR_SNAPSHOT.try_with(Cell::take) {
+            write.await;
+        }
+        tx
+    }
+
+    fn checkpoint(&self, path: &Path) -> DatabaseResult<()> {
+        self.0.checkpoint(path)
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn repair_wallet() -> anyhow::Result<()> {
     // Give client initial balance
@@ -529,7 +558,14 @@ async fn repair_wallet() -> anyhow::Result<()> {
         .disable_mint_fees()
         .build()
         .await;
-    let client = fed.new_client().await;
+    let db = RepairTestDatabase::default().into();
+    let secret = Client::load_or_generate_client_secret(&db).await?;
+    let client = fed
+        .join_client_with_db(
+            db,
+            RootSecret::StandardDoubleDerive(PlainRootSecretStrategy::to_root_secret(&secret)),
+        )
+        .await;
     issue_ecash(&client, sats(1000)).await?;
 
     let client_mint = client.get_first_module::<MintClientModule>()?;
@@ -569,14 +605,8 @@ async fn repair_wallet() -> anyhow::Result<()> {
     }
 
     // Check that already spent notes are detected and repaired
-    {
-        let (
-            NoteKey {
-                amount: first_note_amount,
-                ..
-            },
-            first_note_undecoded,
-        ): (_, SpendableNoteUndecoded) = client_mint
+    let (spent_note_key, spent_note) = {
+        let (first_note_key, first_note_undecoded): (NoteKey, SpendableNoteUndecoded) = client_mint
             .db
             .begin_transaction_nc()
             .await
@@ -585,6 +615,7 @@ async fn repair_wallet() -> anyhow::Result<()> {
             .next()
             .await
             .expect("At least one note exists");
+        let first_note_amount = first_note_key.amount;
         let first_note = first_note_undecoded.decode().expect("Invalid Note format");
         let reissue_operation_id = client_mint
             .reissue_external_notes(
@@ -643,7 +674,8 @@ async fn repair_wallet() -> anyhow::Result<()> {
             new_balance,
             "Balance should go down after repair"
         );
-    }
+        (first_note_key, first_note_undecoded)
+    };
 
     // Check that already used blind nonces are detected and repaired
     {
@@ -708,24 +740,9 @@ async fn repair_wallet() -> anyhow::Result<()> {
             .expect("Failed to insert test note index");
         dbtx.commit_tx().await;
 
-        let (_, reissue_note) = client_mint
-            .spend_notes_with_selector(
-                &SelectNotesWithExactAmount,
-                Amount::from_msats(1),
-                TIMEOUT,
-                false,
-                (),
-            )
-            .await?;
-        let op_id = client_mint.reissue_external_notes(reissue_note, ()).await?;
-        assert_matches!(
-            client_mint
-                .subscribe_reissue_external_notes(op_id)
-                .await?
-                .await_outcome()
-                .await,
-            Some(ReissueExternalNotesState::Done)
-        );
+        // Issue the nonce after the gap directly. Spending and reissuing a note
+        // here also schedules a refund which may allocate another 1-msat index.
+        issue_ecash(&client, Amount::from_msats(1)).await?;
 
         let mut dbtx = client_mint.db.begin_transaction().await;
         dbtx.insert_entry(&TEST_NOTE_INDEX_KEY, &(old_nonce_index - 1))
@@ -764,6 +781,68 @@ async fn repair_wallet() -> anyhow::Result<()> {
         assert_eq!(
             initial_balance, new_balance,
             "Balance should remain unchanged after repair"
+        );
+    }
+
+    // Check that a repair based on stale index candidates does not panic or
+    // roll back an index that was concurrently advanced while repair was doing
+    // federation API checks.
+    {
+        let mut dbtx = client_mint.db.begin_transaction().await;
+        const TEST_NOTE_INDEX_KEY: NextECashNoteIndexKey =
+            NextECashNoteIndexKey(Amount::from_msats(1));
+        let old_nonce_index = dbtx
+            .get_value(&TEST_NOTE_INDEX_KEY)
+            .await
+            .expect("Amount tier exists");
+        let stale_nonce_index = old_nonce_index
+            .checked_sub(1)
+            .expect("Amount tier index was advanced");
+        dbtx.insert_entry(&TEST_NOTE_INDEX_KEY, &stale_nonce_index)
+            .await
+            .expect("Failed to insert test note index");
+        dbtx.commit_tx().await;
+
+        // The previous repair left the last used nonce at old_nonce_index - 1.
+        // One probe is enough to recognize it.
+        let concurrently_advanced_index = old_nonce_index + 1;
+        let writer_db = client_mint.db.clone();
+        let writer_key = spent_note_key.clone();
+        let write = async move {
+            let mut dbtx = writer_db.begin_transaction().await;
+            dbtx.insert_entry(&TEST_NOTE_INDEX_KEY, &concurrently_advanced_index)
+                .await
+                .expect("Failed to concurrently advance test note index");
+            // Only the retry can see this spent note. Returning an empty
+            // summary after the conflict would leave the wallet unrepaired.
+            dbtx.insert_new_entry(&writer_key, &spent_note).await;
+            dbtx.commit_tx().await;
+        };
+        let repair_summary = AFTER_REPAIR_SNAPSHOT
+            .scope(
+                Cell::new(Some(write.boxed())),
+                client_mint.try_repair_wallet(1),
+            )
+            .instrument(tracing::info_span!("repair_after_concurrent_advance"))
+            .await?;
+        assert_eq!(
+            repair_summary.spent_notes.count_items(),
+            1,
+            "The retry should find the newly visible spent note"
+        );
+        let mut dbtx = client_mint.db.begin_transaction_nc().await;
+        assert!(dbtx.get_value(&spent_note_key).await.is_none());
+        let repaired_index = dbtx
+            .get_value(&TEST_NOTE_INDEX_KEY)
+            .await
+            .expect("Amount tier exists");
+        assert_eq!(
+            repaired_index, concurrently_advanced_index,
+            "Repair should preserve the concurrent advance"
+        );
+        assert!(
+            repair_summary.used_indices.is_empty(),
+            "The discarded attempt should not count as a repair"
         );
     }
 

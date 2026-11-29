@@ -4222,7 +4222,7 @@ name = "fedimint-mint-tests"
 version = "0.12.0-alpha"
 dependencies = [
  "anyhow",
- "assert_matches",
+ "async-trait",
  "bitcoin_hashes",
  "bls12_381",
  "clap",
