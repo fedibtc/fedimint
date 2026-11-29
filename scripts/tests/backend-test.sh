@@ -103,6 +103,9 @@ function run_tests() {
 }
 export -f run_tests
 
+if [[ ${FM_TEST_ONLY:-} == esplora && -n ${FM_DEVIMINT_SIGUSR1_ESPLORA:-} ]]; then
+  export FM_ESPLORA_BASE_EXECUTABLE="${FM_ESPLORA_BASE_EXECUTABLE:-$FM_DEVIMINT_SIGUSR1_ESPLORA}"
+fi
 devimint external-daemons --exec bash -c 'run_tests'
 
 echo "fm success: rust-tests"

@@ -744,6 +744,8 @@ in
           export CARGO_DENY_COMPILATION=1
           export FM_TEST_CI_ALL_TIMES=${builtins.toString times}
           export FM_TEST_CI_ALL_DISABLE_ETA=1
+          # Let the Esplora backend lane select the signal-capable indexer.
+          export FM_DEVIMINT_SIGUSR1_ESPLORA=${pkgs.esplora-electrs}/bin/esplora
 
           if [ "$CARGO_PROFILE" = "ci" ]; then
             export CI=true

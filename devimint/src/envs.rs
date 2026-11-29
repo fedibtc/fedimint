@@ -95,6 +95,9 @@ pub const FM_LND_BASE_EXECUTABLE_ENV: &str = "FM_LND_BASE_EXECUTABLE";
 // Env variable to override esplora binary set:
 pub const FM_ESPLORA_BASE_EXECUTABLE_ENV: &str = "FM_ESPLORA_BASE_EXECUTABLE";
 
+/// Absolute path of a managed regtest indexer known to support SIGUSR1.
+pub const FM_DEVIMINT_SIGUSR1_ESPLORA_ENV: &str = "FM_DEVIMINT_SIGUSR1_ESPLORA";
+
 // Env variable to override esplora binary set:
 pub const FM_RECOVERYTOOL_BASE_EXECUTABLE_ENV: &str = "FM_RECOVERYTOOL_BASE_EXECUTABLE";
 

@@ -87,6 +87,22 @@ impl ProcessHandle {
     pub async fn is_running(&self) -> bool {
         self.0.lock().await.child.is_some()
     }
+
+    /// Signal the owned child if it is still alive, serialized with teardown.
+    pub(crate) async fn signal_if_running(&self, signal: nix::sys::signal::Signal) -> Result<bool> {
+        let mut inner = self.0.lock().await;
+        let Some(child) = &mut inner.child else {
+            return Ok(false);
+        };
+        if child.try_wait()?.is_some() {
+            return Ok(false);
+        }
+        // Even if the child exits here, its PID cannot be recycled until it is
+        // reaped. We still hold its handle and exclude both wait and terminate.
+        let pid = child.id().context("missing PID of running child")?;
+        nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid.try_into()?), signal)?;
+        Ok(true)
+    }
 }
 
 #[derive(Debug)]
@@ -1088,5 +1104,35 @@ fn test_parse_clap_version() -> Result<()> {
     let expected_version = DEFAULT_VERSION;
     assert_eq!(expected_version, parse_clap_version(version_str));
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn signal_stops_at_child_exit_and_teardown() -> Result<()> {
+    use nix::sys::signal::Signal;
+
+    fn child() -> Result<ProcessHandle> {
+        let child = tokio::process::Command::new("sleep").arg("60").spawn()?;
+        Ok(ProcessHandle(Arc::new(Mutex::new(ProcessHandleInner {
+            name: "signal-test".into(),
+            child: Some(child),
+        }))))
+    }
+
+    let first = child()?;
+    assert!(first.signal_if_running(Signal::SIGUSR1).await?);
+    // sleep has the default SIGUSR1 disposition; delivery must make it exit.
+    task::timeout(Duration::from_secs(5), async {
+        while first.signal_if_running(Signal::SIGUSR1).await? {
+            task::sleep(Duration::from_millis(10)).await;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    first.await_terminated().await?;
+    let second = child()?;
+    assert!(!first.signal_if_running(Signal::SIGUSR1).await?);
+    second.terminate().await?;
+    assert!(!second.signal_if_running(Signal::SIGUSR1).await?);
     Ok(())
 }

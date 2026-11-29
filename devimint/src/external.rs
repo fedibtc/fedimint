@@ -14,7 +14,9 @@ use fedimint_core::rustls::install_crypto_provider;
 use fedimint_core::task::jit::{JitTry, JitTryAnyhow};
 use fedimint_core::task::{block_in_place, sleep, timeout};
 use fedimint_core::util::backoff_util::api_networking_backoff;
-use fedimint_core::util::{FmtCompact as _, SafeUrl, retry, write_overwrite_async};
+use fedimint_core::util::{
+    FmtCompact as _, FmtCompactAnyhow as _, SafeUrl, retry, write_overwrite_async,
+};
 use fedimint_logging::LOG_DEVIMINT;
 use fedimint_testing_core::node_type::LightningNodeType;
 use futures::StreamExt;
@@ -811,7 +813,7 @@ impl LightningNode {
 
 #[derive(Clone)]
 pub struct Esplora {
-    _process: ProcessHandle,
+    _process: Arc<ProcessHandle>,
     _bitcoind: Bitcoind,
 }
 
@@ -845,15 +847,63 @@ impl Esplora {
             "--jsonrpc-import", // Workaround for incompatible on-disk format
             "--cors=*",         // Allow CORS for WASM recovery tool
         );
+        // A wrapper can serve HTTP through a grandchild without handling the
+        // signal itself. Only opt in for an explicitly identified executable.
+        let program = std::path::Path::new(cmd.cmd.as_std().get_program());
+        let wake_on_blocks = program.is_absolute()
+            && std::env::var_os(crate::envs::FM_DEVIMINT_SIGUSR1_ESPLORA_ENV).as_deref()
+                == Some(program.as_os_str());
         let process = process_mgr.spawn_daemon("esplora", cmd).await?;
 
         Self::wait_for_ready(process_mgr).await?;
         debug!(target: LOG_DEVIMINT, "Esplora ready");
 
+        let process = Arc::new(process);
+        if wake_on_blocks {
+            let child = Arc::downgrade(&process);
+            fedimint_core::runtime::spawn("wake regtest esplora", async move {
+                if let Err(err) = Self::wake_on_blocks(child, btc_rpc_port).await {
+                    warn!(target: LOG_DEVIMINT, err = %err.fmt_compact_anyhow(), "Esplora will poll for blocks normally");
+                }
+            });
+        }
+
         Ok(Self {
             _bitcoind: bitcoind,
             _process: process,
         })
+    }
+
+    /// Wake the local indexer on tip changes, including blocks mined by test
+    /// processes outside devimint. Never keep either daemon alive to notify it.
+    async fn wake_on_blocks(child: std::sync::Weak<ProcessHandle>, port: u16) -> Result<()> {
+        // The RPC transport serializes requests: use a dedicated connection so
+        // the long poll cannot hold up the miner.
+        let rpc = Arc::new(bitcoincore_rpc::Client::new(
+            &format!("http://127.0.0.1:{port}"),
+            Auth::UserPass("bitcoin".into(), "bitcoin".into()),
+        )?);
+        let mut last_tip = None;
+        while child.strong_count() != 0 {
+            // Also return the current tip on timeout so shutdown and a block
+            // arriving between two long polls do not require another block.
+            let rpc = Arc::clone(&rpc);
+            let tip = spawn_blocking(move || rpc.wait_for_new_block(1000))
+                .await??
+                .hash;
+            if last_tip.replace(tip) != Some(tip) {
+                let Some(child) = child.upgrade() else {
+                    break;
+                };
+                if !child
+                    .signal_if_running(nix::sys::signal::Signal::SIGUSR1)
+                    .await?
+                {
+                    break;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Wait until the server is able to respond to requests.
