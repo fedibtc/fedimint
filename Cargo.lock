@@ -4845,6 +4845,7 @@ dependencies = [
  "bitcoin",
  "erased-serde",
  "fedimint-api-client",
+ "fedimint-connectors",
  "fedimint-core",
  "fedimint-logging",
  "fedimint-metrics",

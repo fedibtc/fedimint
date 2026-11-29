@@ -11,6 +11,9 @@ version = { workspace = true }
 [package.metadata.docs.rs]
 rustc-args = ["--cfg", "tokio_unstable"]
 
+[features]
+test-utils = []
+
 [lib]
 name = "fedimint_wallet_server"
 path = "src/lib.rs"
@@ -37,6 +40,10 @@ strum = { workspace = true }
 strum_macros = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
+
+[dev-dependencies]
+fedimint-connectors = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

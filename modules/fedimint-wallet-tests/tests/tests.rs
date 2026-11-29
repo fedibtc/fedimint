@@ -43,7 +43,7 @@ use tracing::{info, warn};
 fn fixtures() -> Fixtures {
     let fixtures = Fixtures::new_primary(DummyClientInit, DummyInit);
     let wallet_client = WalletClientInit::new(fixtures.client_esplora_rpc());
-    fixtures.with_module(wallet_client, WalletInit)
+    fixtures.with_module(wallet_client, fedimint_wallet_server::WalletTestInit)
 }
 
 fn bsats(satoshi: u64) -> bitcoin::Amount {

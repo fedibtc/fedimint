@@ -124,6 +124,21 @@ use crate::metrics::WALLET_BLOCK_COUNT;
 
 mod metrics;
 
+#[cfg(feature = "test-utils")]
+mod test_init;
+#[cfg(feature = "test-utils")]
+pub use test_init::WalletTestInit;
+
+const TEST_VERSION_POLL_INTERVAL: Duration = Duration::from_secs(5);
+
+fn version_poll_interval() -> Duration {
+    if is_running_in_test_env() {
+        TEST_VERSION_POLL_INTERVAL
+    } else {
+        Duration::from_mins(10)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct WalletInit;
 
@@ -357,29 +372,7 @@ impl ServerModuleInit for WalletInit {
     }
 
     async fn init(&self, args: &ServerModuleInitArgs<Self>) -> anyhow::Result<Self::Module> {
-        for direction in ["incoming", "outgoing"] {
-            WALLET_INOUT_FEES_SATS
-                .with_label_values(&[direction])
-                .get_sample_count();
-            WALLET_INOUT_SATS
-                .with_label_values(&[direction])
-                .get_sample_count();
-        }
-        // Eagerly initialize metrics that trigger infrequently
-        WALLET_PEGIN_FEES_SATS.get_sample_count();
-        WALLET_PEGIN_SATS.get_sample_count();
-        WALLET_PEGOUT_SATS.get_sample_count();
-        WALLET_PEGOUT_FEES_SATS.get_sample_count();
-
-        Ok(Wallet::new(
-            args.cfg().to_typed()?,
-            args.db(),
-            args.task_group(),
-            args.our_peer_id(),
-            args.module_api().clone(),
-            args.server_bitcoin_rpc_monitor(),
-        )
-        .await?)
+        Wallet::from_init_args(args, version_poll_interval()).await
     }
 
     fn trusted_dealer_gen(
@@ -1187,6 +1180,36 @@ pub struct Wallet {
 }
 
 impl Wallet {
+    async fn from_init_args<S: ServerModuleInit>(
+        args: &ServerModuleInitArgs<S>,
+        poll_interval: Duration,
+    ) -> anyhow::Result<Self> {
+        for direction in ["incoming", "outgoing"] {
+            WALLET_INOUT_FEES_SATS
+                .with_label_values(&[direction])
+                .get_sample_count();
+            WALLET_INOUT_SATS
+                .with_label_values(&[direction])
+                .get_sample_count();
+        }
+        // Eagerly initialize metrics that trigger infrequently
+        WALLET_PEGIN_FEES_SATS.get_sample_count();
+        WALLET_PEGIN_SATS.get_sample_count();
+        WALLET_PEGOUT_SATS.get_sample_count();
+        WALLET_PEGOUT_FEES_SATS.get_sample_count();
+
+        Self::new_with_poll_interval(
+            args.cfg().to_typed()?,
+            args.db(),
+            args.task_group(),
+            args.our_peer_id(),
+            args.module_api().clone(),
+            args.server_bitcoin_rpc_monitor(),
+            poll_interval,
+        )
+        .await
+    }
+
     pub async fn new(
         cfg: WalletConfig,
         db: &Database,
@@ -1194,6 +1217,27 @@ impl Wallet {
         our_peer_id: PeerId,
         module_api: DynModuleApi,
         server_bitcoin_rpc_monitor: ServerBitcoinRpcMonitor,
+    ) -> anyhow::Result<Wallet> {
+        Self::new_with_poll_interval(
+            cfg,
+            db,
+            task_group,
+            our_peer_id,
+            module_api,
+            server_bitcoin_rpc_monitor,
+            version_poll_interval(),
+        )
+        .await
+    }
+
+    async fn new_with_poll_interval(
+        cfg: WalletConfig,
+        db: &Database,
+        task_group: &TaskGroup,
+        our_peer_id: PeerId,
+        module_api: DynModuleApi,
+        server_bitcoin_rpc_monitor: ServerBitcoinRpcMonitor,
+        poll_interval: Duration,
     ) -> anyhow::Result<Wallet> {
         let broadcast_pending = Arc::new(Notify::new());
         Self::spawn_broadcast_pending_task(
@@ -1203,8 +1247,12 @@ impl Wallet {
             broadcast_pending.clone(),
         );
 
-        let peer_supported_consensus_version =
-            Self::spawn_peer_supported_consensus_version_task(module_api, task_group, our_peer_id);
+        let peer_supported_consensus_version = Self::spawn_peer_supported_consensus_version_task(
+            module_api,
+            task_group,
+            our_peer_id,
+            poll_interval,
+        );
 
         let status = retry("verify network", backoff_util::aggressive_backoff(), || {
             std::future::ready(
@@ -1908,6 +1956,7 @@ impl Wallet {
         api_client: DynModuleApi,
         task_group: &TaskGroup,
         our_peer_id: PeerId,
+        poll_interval: Duration,
     ) -> watch::Receiver<Option<ModuleConsensusVersion>> {
         let (sender, receiver) = watch::channel(None);
         task_group.spawn_cancellable("fetch-peer-consensus-versions", async move {
@@ -1986,12 +2035,7 @@ impl Wallet {
                     break;
                 }
 
-                if is_running_in_test_env() {
-                    // Even in tests we don't want to spam the federation with requests about it
-                    sleep(Duration::from_secs(5)).await;
-                } else {
-                    sleep(Duration::from_mins(10)).await;
-                }
+                sleep(poll_interval).await;
             }
         });
         receiver
@@ -2457,6 +2501,9 @@ impl Serialize for UnsignedTransaction {
         }
     }
 }
+
+#[cfg(test)]
+mod version_poll_tests;
 
 #[cfg(test)]
 mod tests {
