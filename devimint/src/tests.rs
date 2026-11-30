@@ -2128,6 +2128,33 @@ pub async fn test_offline_client_initialization(
 
     info!(target: LOG_DEVIMINT, "Client info while federation offline: {:?}", offline_info);
 
+    if !crate::util::is_backwards_compatibility_test() {
+        // The command's timer expires while the networking task is waiting for
+        // offline peers. A worker can panic during runtime teardown even after
+        // the command prints its result and returns success.
+        // Allow the client's 30-second task-group shutdown grace period.
+        // cmd! sets kill_on_drop, so timing out output() terminates the child.
+        let output = timeout(
+            Duration::from_secs(60),
+            cmd!(client, "dev", "wait", "0.001").cmd.output(),
+        )
+        .await
+        .context("offline wait did not exit")??;
+        anyhow::ensure!(
+            output.status.success(),
+            "offline wait exited {}",
+            output.status
+        );
+        anyhow::ensure!(
+            serde_json::from_slice::<serde_json::Value>(&output.stdout)?.is_null(),
+            "expected offline wait to return null"
+        );
+        anyhow::ensure!(
+            !String::from_utf8_lossy(&output.stderr).contains("panicked at"),
+            "offline wait panicked during shutdown"
+        );
+    }
+
     Ok(())
 }
 
