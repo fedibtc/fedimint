@@ -205,13 +205,13 @@ async fn features_flow_only_after_consensus_starts() {
     let mut features = client.into_features().unwrap();
     features
         .set(&Features {
-            aleph_quiescence: true,
+            aleph_idle_round_delay_ms: Some(900),
             ..Features::default()
         })
         .await
         .unwrap();
     let read: Features = read_frame(&mut child).await.unwrap();
-    assert!(read.aleph_quiescence);
+    assert_eq!(read.aleph_idle_round_delay_ms, Some(900));
 }
 
 #[test]
@@ -261,7 +261,7 @@ async fn features_missing_from_a_frame_are_off() {
     struct Empty {}
     #[derive(Serialize)]
     struct Future {
-        aleph_quiescence: bool,
+        aleph_idle_round_delay_ms: u64,
         not_yet_known: u8,
     }
     let (mut parent, mut child) = tokio::io::duplex(1024);
@@ -269,7 +269,7 @@ async fn features_missing_from_a_frame_are_off() {
     write_frame(
         &mut parent,
         &Future {
-            aleph_quiescence: true,
+            aleph_idle_round_delay_ms: 900,
             not_yet_known: 1,
         },
     )
@@ -279,11 +279,12 @@ async fn features_missing_from_a_frame_are_off() {
         read_frame::<_, Features>(&mut child).await.unwrap(),
         Features::default()
     );
-    assert!(
+    assert_eq!(
         read_frame::<_, Features>(&mut child)
             .await
             .unwrap()
-            .aleph_quiescence
+            .aleph_idle_round_delay_ms,
+        Some(900)
     );
 }
 

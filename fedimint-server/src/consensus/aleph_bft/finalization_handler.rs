@@ -1,7 +1,7 @@
 use aleph_bft::{NodeIndex, Round};
 use fedimint_core::PeerId;
 
-use super::data_provider::{UnitData, UnorderedBatches};
+use super::data_provider::{PendingBatches, UnitData};
 
 pub struct OrderedUnit {
     pub creator: PeerId,
@@ -12,19 +12,19 @@ pub struct OrderedUnit {
 pub struct FinalizationHandler {
     sender: async_channel::Sender<OrderedUnit>,
     identity: PeerId,
-    unordered_batches: UnorderedBatches,
+    pending_batches: PendingBatches,
 }
 
 impl FinalizationHandler {
     pub fn new(
         sender: async_channel::Sender<OrderedUnit>,
         identity: PeerId,
-        unordered_batches: UnorderedBatches,
+        pending_batches: PendingBatches,
     ) -> Self {
         Self {
             sender,
             identity,
-            unordered_batches,
+            pending_batches,
         }
     }
 }
@@ -43,10 +43,11 @@ impl aleph_bft::FinalizationHandler<UnitData> for FinalizationHandler {
         let creator = super::to_peer_id(creator)
             .expect("Finalized units were verified against the broadcast public key set");
 
-        // the data provider stops creating units as soon as all of our batches have
-        // been ordered
-        if creator == self.identity && matches!(data, Some(UnitData::Batch(..))) {
-            self.unordered_batches.ordered();
+        // the data provider stops creating units as soon as all batches with work
+        // have been ordered
+        if let Some(data) = &data {
+            self.pending_batches
+                .ordered(creator, round, creator == self.identity, data);
         }
 
         // the channel is unbounded

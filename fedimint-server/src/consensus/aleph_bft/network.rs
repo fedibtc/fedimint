@@ -19,7 +19,7 @@ use tracing::{error, info, trace};
 
 use super::super::db::SignedSessionOutcomeKey;
 use super::super::peer_availability::PeerActivity;
-use super::data_provider::UnitData;
+use super::data_provider::{PendingBatches, UnitData};
 use super::keychain::Keychain;
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -41,9 +41,9 @@ pub type NetworkData = aleph_bft::NetworkData<
 >;
 
 /// The variant of [`P2PMessage::Default`] by which a guardian with a shutdown
-/// due at the end of a session asks its peers to stop parking under Aleph
-/// quiescence, so the session completes without waiting for their park
-/// deadline. P2P messages travel bincode-encoded, so a variant unknown to
+/// due at the end of a session asks its peers to stop slowing down under Aleph
+/// quiescence, so the session completes without the remaining rounds at their
+/// idle pace. P2P messages travel bincode-encoded, so a variant unknown to
 /// older peers would fail to decode; as `Default`, older peers decode and
 /// ignore it. The index is far above upstream's variants, so it does not
 /// collide with one they add.
@@ -67,17 +67,20 @@ pub struct Network {
     peer_activity: Arc<Mutex<PeerActivity>>,
     signed_outcomes_sender: Sender<(PeerId, SignedSessionOutcome)>,
     signatures_sender: Sender<(PeerId, schnorr::Signature)>,
+    pending_batches: PendingBatches,
     db: Database,
     session_index: u64,
     drain_sender: watch::Sender<bool>,
 }
 
 impl Network {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         connections: DynP2PConnections<P2PMessage>,
         peer_activity: Arc<Mutex<PeerActivity>>,
         signed_outcomes_sender: Sender<(PeerId, SignedSessionOutcome)>,
         signatures_sender: Sender<(PeerId, schnorr::Signature)>,
+        pending_batches: PendingBatches,
         db: Database,
         session_index: u64,
         drain_sender: watch::Sender<bool>,
@@ -87,6 +90,7 @@ impl Network {
             peer_activity,
             signed_outcomes_sender,
             signatures_sender,
+            pending_batches,
             db,
             session_index,
             drain_sender,
@@ -134,9 +138,21 @@ impl aleph_bft::Network<NetworkData> for Network {
 
                     match NetworkData::decode(&mut IoReader(bytes.as_slice())) {
                         Ok(network_data) => {
+                            let units = network_data.carried_units();
+
                             // in order to bound the RAM consumption of a session we have to bound
                             // the size of an individual unit in memory
-                            if network_data.included_data().iter().all(UnitData::is_valid) {
+                            if units
+                                .iter()
+                                .filter_map(|unit| unit.data.as_ref())
+                                .all(UnitData::is_valid)
+                            {
+                                // a quiescent data provider wakes up for our peers' batches
+                                // with work
+                                for unit in &units {
+                                    self.pending_batches.heard(unit);
+                                }
+
                                 return Some(network_data);
                             }
 

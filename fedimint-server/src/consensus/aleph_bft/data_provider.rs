@@ -1,13 +1,14 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use fedimint_core::TransactionId;
+use aleph_bft::{CarriedUnit, Round};
 use fedimint_core::config::ALEPH_BFT_UNIT_BYTE_LIMIT;
-use fedimint_core::encoding::Encodable;
+use fedimint_core::encoding::{Decodable, Encodable};
+use fedimint_core::module::registry::ModuleDecoderRegistry;
 use fedimint_core::secp256k1::schnorr;
 use fedimint_core::session_outcome::ConsensusItem;
+use fedimint_core::{PeerId, TransactionId};
 use tokio::sync::watch;
 
 use crate::LOG_CONSENSUS;
@@ -32,38 +33,216 @@ impl UnitData {
     }
 }
 
-/// The number of batches we have attached to our own units which have not been
-/// ordered yet, shared between the [`DataProvider`] which creates them and the
-/// [`super::finalization_handler::FinalizationHandler`] which observes them
-/// being ordered.
+/// What keeps a quiescent [`DataProvider`] creating units at the normal pace in
+/// this session: the batches that, as far as we know, await ordering and carry
+/// work.
 ///
-/// Only our own batches keep a quiescent provider creating units. A peer's
-/// batch or unit does not wake us: a guardian without quiescence re-proposes
-/// its votes every second and creates a unit every round, so such a wake would
-/// keep a federation awake while any of its guardians runs an older build. The
-/// cost: an item that only one guardian has waits until another guardian has
-/// work of its own, such as its next unix time vote.
-#[derive(Clone, Default)]
-pub struct UnorderedBatches(Arc<AtomicUsize>);
+/// - Our own batches, from their creation until they are ordered.
+/// - A peer's batch that carries a transaction, or an item that we have not
+///   ordered from this peer yet in this session. A batch which only one
+///   guardian has then gets ordered right away rather than at the idle pace.
+///
+/// A peer's batch of items that we already ordered from it does not speed us
+/// up.
+/// A guardian without the vote dedup of
+/// [`fedimint_server_core::quiescence`] re-proposes its unchanged votes on
+/// every poll, so nearly every unit it creates carries such a batch, and
+/// speeding up for it would keep a federation at full speed while any of its
+/// guardians runs an older build. Its votes that change still speed us up. Nor
+/// does a peer unit without data, as such a guardian creates one every round.
+///
+/// The record of ordered items lives as long as the session. Bounding it by
+/// the session bounds it by what the session outcome holds anyway, and the
+/// only cost is that an older guardian's unchanged votes speed us up once at
+/// the start of every session.
+///
+/// The [`DataProvider`] counts our batches as it creates them, the
+/// [`super::network::Network`] records our peers' units of this session as
+/// they arrive, and the [`super::finalization_handler::FinalizationHandler`]
+/// clears batches and records their items as they are ordered.
+#[derive(Clone)]
+pub struct PendingBatches {
+    /// Peers keep rebroadcasting the last units of the session they just
+    /// finished while we run the next one. Those units are no work of ours.
+    session: u64,
+    /// The session outcome only takes items from units below this round, so a
+    /// unit at or above it carries no work. Bounding the rounds we record also
+    /// bounds the memory a peer can make us spend on units that AlephBFT has
+    /// not verified yet, to what the broadcast itself may hold.
+    rounds: Round,
+    decoders: ModuleDecoderRegistry,
+    state: Arc<watch::Sender<PendingBatchesState>>,
+}
 
-impl UnorderedBatches {
-    pub fn created(&self) {
-        self.0.fetch_add(1, Ordering::Relaxed);
+#[derive(Debug, Default)]
+pub struct PendingBatchesState {
+    ours: usize,
+    /// Our peers' unordered batches that carry work, by the creator and round
+    /// of their unit, since two guardians may attach equal batches to their
+    /// units, with the items that make them work.
+    peers: BTreeMap<(PeerId, Round), Vec<ConsensusItem>>,
+    /// Aleph BFT rebroadcasts a guardian's latest unit until it creates the
+    /// next one and sends units again in responses, so we remember which units
+    /// were ordered in order to not take such a copy for new work.
+    ordered: BTreeSet<(PeerId, Round)>,
+    /// The items other than transactions of each peer's batches ordered in
+    /// this session. Only membership is read, never the iteration order, and
+    /// `ConsensusItem` is not `Ord`.
+    #[allow(clippy::disallowed_types)]
+    ordered_items: BTreeMap<PeerId, std::collections::HashSet<ConsensusItem>>,
+}
+
+impl PendingBatchesState {
+    /// Whether nothing keeps us from slowing down.
+    fn idle(&self) -> bool {
+        self.ours == 0 && self.peers.is_empty()
     }
 
-    pub fn ordered(&self) {
-        // Aleph BFT replays every unit of the current session from our backup on
-        // a restart, thereby ordering batches we have not created in this
-        // process. Hence we saturate at zero instead of underflowing.
-        self.0
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |batches| {
-                Some(batches.saturating_sub(1))
+    /// The items of a peer's batch that are work: its transactions, and the
+    /// items we have not ordered from this peer yet.
+    fn work(&self, creator: PeerId, items: Vec<ConsensusItem>) -> Vec<ConsensusItem> {
+        let ordered = self.ordered_items.get(&creator);
+
+        items
+            .into_iter()
+            .filter(|item| {
+                matches!(item, ConsensusItem::Transaction(..))
+                    || ordered.is_none_or(|ordered| !ordered.contains(item))
             })
-            .expect("The closure always returns Some");
+            .collect()
+    }
+}
+
+impl PendingBatches {
+    pub fn new(session: u64, rounds: Round, decoders: ModuleDecoderRegistry) -> Self {
+        Self {
+            session,
+            rounds,
+            decoders,
+            state: Arc::new(watch::channel(PendingBatchesState::default()).0),
+        }
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.0.load(Ordering::Relaxed) == 0
+    pub(super) fn created(&self) {
+        self.state.send_if_modified(|state| {
+            state.ours += 1;
+            // only a peer's batch needs to end a waiting data provider's wait
+            false
+        });
+    }
+
+    /// The items of a batch. A batch that does not decode is ordered and then
+    /// discarded by every guardian, so we treat it as a single unknown item:
+    /// it wakes us once, but its rebroadcasts do not.
+    fn items(&self, bytes: &[u8]) -> Vec<ConsensusItem> {
+        Vec::<ConsensusItem>::consensus_decode_whole(bytes, &self.decoders).unwrap_or_else(|_| {
+            vec![ConsensusItem::Default {
+                variant: u64::MAX,
+                bytes: bytes.to_vec(),
+            }]
+        })
+    }
+
+    /// Record the batch of a unit of this session received from a peer, if it
+    /// carries work. The unit is not verified yet, so a peer can keep us from
+    /// going quiescent, but nothing else.
+    pub fn heard(&self, unit: &CarriedUnit<UnitData>) {
+        let Some(UnitData::Batch(bytes)) = &unit.data else {
+            return;
+        };
+
+        if unit.session != self.session || unit.round >= self.rounds {
+            return;
+        }
+
+        // a peer can name any node index in a message it sends us
+        let Some(creator) = super::to_peer_id(unit.creator) else {
+            return;
+        };
+
+        let key = (creator, unit.round);
+
+        {
+            let state = self.state.borrow();
+
+            if state.ordered.contains(&key) || state.peers.contains_key(&key) {
+                return;
+            }
+        }
+
+        let items = self.items(bytes);
+
+        self.state.send_if_modified(|state| {
+            if state.ordered.contains(&key) || state.peers.contains_key(&key) {
+                return false;
+            }
+
+            let work = state.work(creator, items);
+
+            if work.is_empty() {
+                return false;
+            }
+
+            state.peers.insert(key, work);
+
+            true
+        });
+    }
+
+    pub fn ordered(&self, creator: PeerId, round: Round, ours: bool, data: &UnitData) {
+        let UnitData::Batch(bytes) = data else {
+            return;
+        };
+
+        let items = (!ours).then(|| self.items(bytes));
+
+        self.state.send_if_modified(|state| {
+            // Aleph BFT replays every unit of the current session from our backup on
+            // a restart, thereby ordering batches we have not created in this
+            // process. Hence we saturate at zero instead of underflowing.
+            if ours {
+                state.ours = state.ours.saturating_sub(1);
+            }
+
+            state.peers.remove(&(creator, round));
+            state.ordered.insert((creator, round));
+
+            if let Some(items) = items {
+                state.ordered_items.entry(creator).or_default().extend(
+                    items
+                        .into_iter()
+                        .filter(|item| !matches!(item, ConsensusItem::Transaction(..))),
+                );
+
+                // A peer's later batches that repeat what is now ordered are no
+                // work any more.
+                let ordered = &state.ordered_items[&creator];
+
+                state.peers.retain(|(peer, _), work| {
+                    if *peer != creator {
+                        return true;
+                    }
+
+                    work.retain(|item| {
+                        matches!(item, ConsensusItem::Transaction(..)) || !ordered.contains(item)
+                    });
+
+                    !work.is_empty()
+                });
+            }
+
+            // ordering never gives a waiting data provider work
+            false
+        });
+    }
+
+    fn subscribe(&self) -> watch::Receiver<PendingBatchesState> {
+        self.state.subscribe()
+    }
+
+    #[cfg(test)]
+    pub(super) fn idle(&self) -> bool {
+        self.state.borrow().idle()
     }
 }
 
@@ -74,10 +253,12 @@ pub struct DataProvider {
     leftover_item: Option<ConsensusItem>,
     timestamp_sender: async_channel::Sender<Instant>,
     is_recovery: bool,
-    unordered_batches: UnorderedBatches,
-    session_index: u64,
-    park_deadline: Option<Instant>,
-    quiescence: watch::Receiver<bool>,
+    pending_batches: PendingBatches,
+    pending_changes: watch::Receiver<PendingBatchesState>,
+    /// When we last returned data or none, which the idle round delay counts
+    /// from.
+    last_unit: Instant,
+    quiescence: watch::Receiver<Option<Duration>>,
     shutdown: watch::Receiver<Option<ScheduledShutdown>>,
     drain: watch::Receiver<bool>,
 }
@@ -89,9 +270,7 @@ impl DataProvider {
         signature_receiver: watch::Receiver<Option<schnorr::Signature>>,
         timestamp_sender: async_channel::Sender<Instant>,
         is_recovery: bool,
-        unordered_batches: UnorderedBatches,
-        session_index: u64,
-        park_deadline: Option<Instant>,
+        pending_batches: PendingBatches,
         shutdown: watch::Receiver<Option<ScheduledShutdown>>,
         drain: watch::Receiver<bool>,
     ) -> Self {
@@ -102,9 +281,9 @@ impl DataProvider {
             leftover_item: None,
             timestamp_sender,
             is_recovery,
-            unordered_batches,
-            session_index,
-            park_deadline,
+            pending_changes: pending_batches.subscribe(),
+            pending_batches,
+            last_unit: Instant::now(),
             quiescence: fedimint_server_core::quiescence::subscribe(),
             shutdown,
             drain,
@@ -112,12 +291,19 @@ impl DataProvider {
     }
 
     /// Whether an admin scheduled a shutdown at the end of this session. We
-    /// then stop parking, and the engine asks our peers to drain the session
-    /// as well, since a round needs units from 2f+1 guardians.
+    /// then stop slowing down, and the engine asks our peers to drain the
+    /// session as well, since a round needs units from 2f+1 guardians.
     fn shutdown_due(&mut self) -> bool {
         self.shutdown
             .borrow_and_update()
-            .is_some_and(|scheduled| scheduled.session <= self.session_index)
+            .is_some_and(|scheduled| scheduled.session <= self.pending_batches.session)
+    }
+
+    /// Return the data of our next unit, from whose creation we count the idle
+    /// round delay.
+    fn unit(&mut self, data: Option<UnitData>) -> Option<UnitData> {
+        self.last_unit = Instant::now();
+        data
     }
 
     /// Whether the item is not a transaction we already attached to a unit.
@@ -136,8 +322,10 @@ impl aleph_bft::DataProvider<UnitData> for DataProvider {
     async fn get_data(&mut self) -> Option<UnitData> {
         loop {
             // we only attach our signature as no more items can be ordered in this session
-            if let Some(signature) = *self.signature_receiver.borrow() {
-                return Some(UnitData::Signature(signature.serialize()));
+            let signature = *self.signature_receiver.borrow();
+
+            if let Some(signature) = signature {
+                return self.unit(Some(UnitData::Signature(signature.serialize())));
             }
 
             // the length of a vector is encoded in at most 9 bytes
@@ -182,28 +370,31 @@ impl aleph_bft::DataProvider<UnitData> for DataProvider {
 
                 assert!(bytes.len() <= ALEPH_BFT_UNIT_BYTE_LIMIT);
 
-                self.unordered_batches.created();
+                self.pending_batches.created();
 
-                return Some(UnitData::Batch(bytes));
+                return self.unit(Some(UnitData::Batch(bytes)));
             }
 
-            // Without quiescence we create a unit every round, with or without data.
-            // With it, as long as a batch of ours still awaits ordering, we keep
-            // creating units without data such that the broadcast grows the dag and
-            // orders it. Otherwise there is no work to be done and we go quiescent
-            // until an item is submitted to us, the session ends, the park deadline
-            // passes, quiescence is turned off, a shutdown is scheduled at the end
-            // of this session, or a peer asks us to drain this session for its own
-            // shutdown.
-            let park_deadline = self.park_deadline?;
+            // Without quiescence we create a unit every round, with or without data,
+            // after AlephBFT's round delay. With it, as long as a batch of ours or a
+            // peer's batch with work still awaits ordering we do the same, such that the
+            // broadcast grows the dag and orders it. Otherwise there is no work
+            // to be done and we create our unit only once the idle round delay
+            // has passed since our last one, or earlier once an item is
+            // submitted to us, a peer's batch with work arrives, quiescence is
+            // switched, a shutdown is scheduled at the end of this session, or
+            // a peer asks us to drain this session for its own shutdown. We
+            // never stop creating units, so a session still completes within
+            // rounds times the idle round delay.
+            let Some(idle_round_delay) = *self.quiescence.borrow_and_update() else {
+                return self.unit(None);
+            };
 
-            if !*self.quiescence.borrow_and_update()
-                || Instant::now() >= park_deadline
-                || !self.unordered_batches.is_empty()
+            if !self.pending_changes.borrow_and_update().idle()
                 || self.shutdown_due()
                 || *self.drain.borrow_and_update()
             {
-                return None;
+                return self.unit(None);
             }
 
             tokio::select! {
@@ -215,7 +406,7 @@ impl aleph_bft::DataProvider<UnitData> for DataProvider {
                             }
                         }
                         // the sender is dropped as the server shuts down, in which case
-                        // we park instead of spinning on the closed channel
+                        // we wait instead of spinning on the closed channel
                         Err(..) => std::future::pending::<()>().await,
                     }
                 }
@@ -226,6 +417,8 @@ impl aleph_bft::DataProvider<UnitData> for DataProvider {
                 }
                 // The switch lives as long as the process.
                 _ = self.quiescence.changed() => {}
+                // We hold the sender ourselves.
+                _ = self.pending_changes.changed() => {}
                 changed = self.shutdown.changed() => {
                     if changed.is_err() {
                         std::future::pending::<()>().await;
@@ -236,7 +429,9 @@ impl aleph_bft::DataProvider<UnitData> for DataProvider {
                         std::future::pending::<()>().await;
                     }
                 }
-                () = tokio::time::sleep_until(park_deadline.into()) => {}
+                () = tokio::time::sleep_until((self.last_unit + idle_round_delay).into()) => {
+                    return self.unit(None);
+                }
             }
         }
     }

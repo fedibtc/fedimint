@@ -33,6 +33,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::str::FromStr as _;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, ensure};
 use fedimint_core::base32::{FEDIMINT_PREFIX, decode_prefixed};
@@ -148,9 +149,10 @@ pub enum ParentMessage {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Features {
-    /// Create AlephBFT units only while there is something to order
+    /// While there is nothing to order, create an AlephBFT unit only every
+    /// this many milliseconds; missing means quiescence is off
     /// ([`fedimint_server_core::quiescence`]).
-    pub aleph_quiescence: bool,
+    pub aleph_idle_round_delay_ms: Option<u64>,
     /// Kill switch: give iroh endpoints 0.12's QUIC timeouts, 60s idle and 30s
     /// keep-alive, instead of 0.13's 5s and 1s. Endpoints fix their timeouts
     /// when they are built, so only [`FM_FEATURES_ENV`] sets this; frames
@@ -189,12 +191,13 @@ impl Features {
 
     /// Switch this process to the runtime features among these.
     fn apply(&self) {
-        let previous = fedimint_server_core::quiescence::set_enabled(self.aleph_quiescence);
-        if previous != self.aleph_quiescence {
+        let idle_round_delay = self.aleph_idle_round_delay_ms.map(Duration::from_millis);
+        let previous = fedimint_server_core::quiescence::set_idle_round_delay(idle_round_delay);
+        if previous != idle_round_delay {
             tracing::info!(
                 target: fedimint_logging::LOG_CONSENSUS,
                 safe_to_share = true,
-                enabled = self.aleph_quiescence,
+                idle_round_delay_ms = self.aleph_idle_round_delay_ms,
                 "Aleph quiescence switched"
             );
         }
