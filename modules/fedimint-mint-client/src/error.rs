@@ -9,6 +9,7 @@ use fedimint_client_module::error::{
     AddStateMachinesError, OperationLookupError, TransactionSubmitError,
 };
 use fedimint_core::config::FederationIdPrefix;
+use fedimint_core::core::OperationId;
 use fedimint_core::db::DatabaseError;
 use fedimint_core::encoding::DecodeError;
 use fedimint_core::{Amount, PeerId};
@@ -51,6 +52,11 @@ pub enum SpendOOBError {
     /// A spend of zero has nothing to hand out.
     #[error("Zero-amount out-of-band spends are not supported")]
     ZeroAmount,
+
+    /// The caller-named operation already exists, so this spend was not
+    /// made again; no note was touched.
+    #[error("Operation with id {} already exists", .0.fmt_short())]
+    OperationExists(OperationId),
 
     /// The notes to hand out could not be picked.
     #[error("The notes to spend could not be selected")]
