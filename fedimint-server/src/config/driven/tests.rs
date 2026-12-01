@@ -256,6 +256,23 @@ fn frames_switch_the_walletv2_vote_delay() {
 }
 
 #[tokio::test]
+async fn frames_switch_p2p_sequential_frame_reads() {
+    use crate::net::p2p::{SEQUENTIAL_FRAME_READS_SWITCH, set_sequential_frame_reads};
+
+    let _switch = SEQUENTIAL_FRAME_READS_SWITCH.lock().await;
+
+    Features {
+        p2p_sequential_frame_reads: true,
+        ..Features::default()
+    }
+    .apply();
+    assert!(set_sequential_frame_reads(true));
+
+    Features::default().apply();
+    assert!(!set_sequential_frame_reads(false));
+}
+
+#[tokio::test]
 async fn features_missing_from_a_frame_are_off() {
     #[derive(Serialize)]
     struct Empty {}

@@ -74,7 +74,7 @@ use crate::fedimint_core::net::IP2PConnections;
 use crate::metrics::initialize_gauge_metrics;
 use crate::net::api::announcement::start_api_announcement_service;
 use crate::net::api::pkarr_publish::start_pkarr_publish_service;
-use crate::net::p2p::{ReconnectP2PConnections, p2p_status_channels};
+use crate::net::p2p::{P2PMessageOrder, ReconnectP2PConnections, p2p_status_channels};
 use crate::net::p2p_connector::{IP2PConnector, TlsTcpConnector};
 
 pub mod metrics;
@@ -290,6 +290,7 @@ pub async fn run_with_iroh_p2p_relays_and_next_api(
                 &task_group,
                 p2p_status_senders,
                 p2p_max_connection_age,
+                P2PMessageOrder::Arrival,
             )
             .into_dyn();
 
@@ -545,6 +546,7 @@ pub async fn run_driven(
             &task_group,
             status_senders,
             p2p_max_connection_age,
+            P2PMessageOrder::Arrival,
         )
         .into_dyn();
         (cfg, connections, status_receivers)
@@ -608,6 +610,9 @@ pub async fn run_driven(
                 // DKG messages are not replayed after disconnects. Match
                 // interactive setup: do not retire these connections by age.
                 None,
+                // DKG exchanges messages in lockstep and needs them in order.
+                // These connections also carry consensus until the next restart.
+                P2PMessageOrder::Sent,
             )
             .into_dyn();
 
@@ -1107,6 +1112,9 @@ pub async fn run_config_gen_with_iroh_p2p_relays(
                     task_group,
                     p2p_status_senders,
                     None,
+                    // DKG exchanges messages in lockstep and needs them in order.
+                    // These connections also carry consensus until the next restart.
+                    P2PMessageOrder::Sent,
                 )
                 .into_dyn();
 
@@ -1241,6 +1249,9 @@ pub async fn run_config_gen_with_iroh_p2p_relays(
                     task_group,
                     p2p_status_senders,
                     None,
+                    // A restored config skips DKG, so these connections only
+                    // ever carry consensus traffic.
+                    P2PMessageOrder::Arrival,
                 )
                 .into_dyn();
 

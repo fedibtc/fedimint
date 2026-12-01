@@ -161,6 +161,11 @@ pub struct Features {
     /// Kill switch: vote the walletv2 block count as 0.12 does
     /// ([`fedimint_server_core::walletv2_vote_delay`]).
     pub walletv2_legacy_vote_delay: bool,
+    /// Kill switch: read one p2p frame from a peer at a time on consensus
+    /// connections too, as before concurrent frame reads
+    /// ([`crate::net::p2p::set_sequential_frame_reads`]). Open connections
+    /// switch before the next frame they accept.
+    pub p2p_sequential_frame_reads: bool,
 }
 
 impl Features {
@@ -209,6 +214,15 @@ impl Features {
                 safe_to_share = true,
                 legacy = self.walletv2_legacy_vote_delay,
                 "Walletv2 vote delay switched"
+            );
+        }
+        let previous = crate::net::p2p::set_sequential_frame_reads(self.p2p_sequential_frame_reads);
+        if previous != self.p2p_sequential_frame_reads {
+            tracing::info!(
+                target: fedimint_logging::LOG_CONSENSUS,
+                safe_to_share = true,
+                sequential = self.p2p_sequential_frame_reads,
+                "P2P sequential frame reads switched"
             );
         }
     }

@@ -14,7 +14,8 @@ use tokio::time::timeout;
 
 use super::{
     P2PConnection, P2PConnectionSMCommon, P2PConnectionSMState, P2PConnectionState,
-    P2PConnectionStateMachine,
+    P2PConnectionStateMachine, P2PMessageOrder, SEQUENTIAL_FRAME_READS_SWITCH,
+    set_sequential_frame_reads,
 };
 use crate::metrics::{
     PEER_MESSAGES_DROPPED, PEER_SEND_DURATION_SECONDS, PEER_TRANSPORT_BYTES,
@@ -254,6 +255,7 @@ impl StatusMachineHarness {
                 status_sender,
                 max_connection_age: None,
                 connection_deadline: None,
+                message_order: P2PMessageOrder::Sent,
             },
         };
         let task = runtime::spawn("p2p-status-machine-test", async move {
@@ -689,6 +691,7 @@ async fn receives_while_a_send_is_parked_on_flow_control() {
             status_sender,
             max_connection_age: None,
             connection_deadline: None,
+            message_order: P2PMessageOrder::Sent,
         },
     };
 
@@ -765,6 +768,7 @@ async fn replacement_connection_does_not_cancel_in_flight_send() {
             status_sender,
             max_connection_age: None,
             connection_deadline: None,
+            message_order: P2PMessageOrder::Sent,
         },
     };
 
@@ -881,6 +885,16 @@ impl IP2PConnection<u64> for SlowReceiveConnection {
 /// message was lost, and the DKG sends each message exactly once.
 #[tokio::test]
 async fn replacement_connection_does_not_cancel_in_flight_receive() {
+    replacement_connection_lets_in_flight_receive_finish(P2PMessageOrder::Sent).await;
+}
+
+/// Reading frames concurrently must keep the same drain guarantee.
+#[tokio::test]
+async fn replacement_connection_does_not_cancel_in_flight_concurrent_receive() {
+    replacement_connection_lets_in_flight_receive_finish(P2PMessageOrder::Arrival).await;
+}
+
+async fn replacement_connection_lets_in_flight_receive_finish(message_order: P2PMessageOrder) {
     let (connection_sender, incoming_connections) = async_channel::bounded(1);
     let (_outgoing_sender, outgoing_receiver) = async_channel::bounded(1);
     let (incoming_sender, incoming_receiver) = async_channel::bounded(1);
@@ -914,6 +928,7 @@ async fn replacement_connection_does_not_cancel_in_flight_receive() {
             status_sender,
             max_connection_age: None,
             connection_deadline: None,
+            message_order,
         },
     };
 
@@ -1062,6 +1077,7 @@ async fn redials_when_a_send_stalls() {
             status_sender,
             max_connection_age: None,
             connection_deadline: None,
+            message_order: P2PMessageOrder::Sent,
         },
     };
 
@@ -1187,6 +1203,7 @@ async fn counts_incoming_drops_and_times_sends() {
             status_sender,
             max_connection_age: None,
             connection_deadline: None,
+            message_order: P2PMessageOrder::Sent,
         },
     };
     let task = runtime::spawn("p2p-drop-metrics-test", async move {
@@ -1229,4 +1246,189 @@ async fn counts_incoming_drops_and_times_sends() {
     assert_eq!(dropped_messages(&peer, "outgoing"), 0);
 
     task.abort();
+}
+
+/// A frame that is complete as soon as it is accepted.
+struct ReadyFrame(u64);
+
+#[async_trait]
+impl IP2PFrame<u64> for ReadyFrame {
+    async fn read_to_end(&mut self) -> anyhow::Result<u64> {
+        Ok(self.0)
+    }
+}
+
+/// A connection that hands out the frames the test queues, and never
+/// completes a send.
+struct QueuedFramesConnection {
+    frames: async_channel::Receiver<DynIP2PFrame<u64>>,
+}
+
+#[async_trait]
+impl IP2PConnection<u64> for QueuedFramesConnection {
+    async fn send(&self, _message: u64) -> anyhow::Result<()> {
+        future::pending().await
+    }
+
+    async fn receive(&self) -> anyhow::Result<DynIP2PFrame<u64>> {
+        Ok(self.frames.recv().await?)
+    }
+
+    fn rtt(&self) -> Option<Duration> {
+        None
+    }
+
+    fn connection_type(&self) -> Option<ConnectionType> {
+        Some(ConnectionType::Direct)
+    }
+}
+
+/// A connected state machine whose peer's frames the test feeds one by one.
+struct QueuedFramesPeer {
+    frames: async_channel::Sender<DynIP2PFrame<u64>>,
+    incoming: async_channel::Receiver<u64>,
+    task: JoinHandle<()>,
+}
+
+impl QueuedFramesPeer {
+    fn spawn(message_order: P2PMessageOrder) -> Self {
+        let (connection_sender, incoming_connections) = async_channel::bounded(1);
+        let (outgoing_sender, outgoing_receiver) = async_channel::bounded(1);
+        let (incoming_sender, incoming) = async_channel::bounded(5);
+        let (status_sender, _status_receiver) = watch::channel(P2PConnectionState {
+            connected: None,
+            last_error: None,
+        });
+        let (frames, frame_receiver) = async_channel::unbounded();
+
+        let mut state_machine = P2PConnectionStateMachine {
+            state: P2PConnectionSMState::Connected(Arc::new(QueuedFramesConnection {
+                frames: frame_receiver,
+            })),
+            common: P2PConnectionSMCommon {
+                incoming_sender,
+                outgoing_receiver,
+                our_id: PeerId::from(1),
+                our_id_str: "1".to_owned(),
+                peer_id: PeerId::from(0),
+                peer_id_str: "0".to_owned(),
+                connector: Arc::new(PendingConnector { fallback: None }),
+                incoming_connections,
+                status_sender,
+                max_connection_age: None,
+                connection_deadline: None,
+                message_order,
+            },
+        };
+
+        let task = runtime::spawn("p2p-queued-frames-test", async move {
+            // Holding the senders keeps the state machine connected.
+            let _senders = (connection_sender, outgoing_sender);
+
+            while let Some(next) = state_machine.state_transition().await {
+                state_machine = next;
+            }
+        });
+
+        Self {
+            frames,
+            incoming,
+            task,
+        }
+    }
+
+    /// Queues a frame that stalls in `read_to_end`, waits until it is being
+    /// read, and returns its release.
+    async fn stalled_frame(&self, message: u64) -> Arc<Notify> {
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+
+        self.frames
+            .send(
+                SlowFrame {
+                    entered: entered.clone(),
+                    release: release.clone(),
+                    message,
+                }
+                .into_dyn(),
+            )
+            .await
+            .expect("connection is open");
+
+        timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("the stalled frame is being read");
+
+        release
+    }
+
+    async fn ready_frame(&self, message: u64) {
+        self.frames
+            .send(ReadyFrame(message).into_dyn())
+            .await
+            .expect("connection is open");
+    }
+
+    async fn next_message(&self) -> u64 {
+        timeout(Duration::from_secs(5), self.incoming.recv())
+            .await
+            .expect("a message is delivered")
+            .expect("incoming channel is open")
+    }
+
+    async fn assert_no_message(&self) {
+        assert!(
+            timeout(Duration::from_millis(200), self.incoming.recv())
+                .await
+                .is_err(),
+            "no message overtakes the stalled frame"
+        );
+    }
+}
+
+impl Drop for QueuedFramesPeer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// On Iroh every message has its own stream, so a lost packet stalls only the
+/// frame it belongs to. Consensus reads past that frame, unless the kill switch
+/// is on, which applies to connections that are already open.
+#[tokio::test]
+async fn arrival_order_reads_past_a_stalled_frame_unless_switched_off() {
+    let _switch = SEQUENTIAL_FRAME_READS_SWITCH.lock().await;
+    set_sequential_frame_reads(false);
+
+    let peer = QueuedFramesPeer::spawn(P2PMessageOrder::Arrival);
+
+    let release = peer.stalled_frame(1).await;
+    peer.ready_frame(2).await;
+    assert_eq!(peer.next_message().await, 2);
+    release.notify_one();
+    assert_eq!(peer.next_message().await, 1);
+
+    set_sequential_frame_reads(true);
+
+    let release = peer.stalled_frame(3).await;
+    peer.ready_frame(4).await;
+    peer.assert_no_message().await;
+    release.notify_one();
+    assert_eq!(peer.next_message().await, 3);
+    assert_eq!(peer.next_message().await, 4);
+
+    set_sequential_frame_reads(false);
+}
+
+/// DKG relies on receiving a peer's messages in the order they were sent.
+#[tokio::test]
+async fn sent_order_waits_for_a_stalled_frame() {
+    let peer = QueuedFramesPeer::spawn(P2PMessageOrder::Sent);
+
+    let release = peer.stalled_frame(1).await;
+    peer.ready_frame(2).await;
+    peer.assert_no_message().await;
+    release.notify_one();
+    assert_eq!(peer.next_message().await, 1);
+    assert_eq!(peer.next_message().await, 2);
 }
