@@ -115,8 +115,11 @@ pub(super) async fn build_iroh_endpoint(
 /// Guardians send each other a small AlephBFT unit every round, so without
 /// this almost every packet they send is answered by an ACK-only packet of its
 /// own: in a lab federation of ten guardians, about half of all P2P packets.
-/// The QUIC ACK frequency extension is a transport parameter, so a peer
-/// without it keeps acknowledging as before.
+/// A delay longer than the gap between two units on a link lets the ACK ride
+/// on the next unit instead, given a QUIC stack that adds pending ACKs to
+/// packets it sends anyway (the fedibtc noq fork does). The QUIC ACK frequency
+/// extension is a transport parameter, so a peer without it keeps
+/// acknowledging as before.
 fn p2p_ack_frequency() -> AckFrequencyConfig {
     let mut config = AckFrequencyConfig::default();
     config
@@ -126,11 +129,11 @@ fn p2p_ack_frequency() -> AckFrequencyConfig {
 }
 
 /// See [`p2p_ack_frequency`].
-const P2P_ACK_ELICITING_THRESHOLD: u32 = 10;
+const P2P_ACK_ELICITING_THRESHOLD: u32 = 32;
 
-/// See [`p2p_ack_frequency`]. noq caps the delay it asks for at the larger of
-/// the round trip time and 25 ms.
-const P2P_MAX_ACK_DELAY: Duration = Duration::from_millis(250);
+/// See [`p2p_ack_frequency`]. Upstream noq caps the delay it asks for at the
+/// larger of the round trip time and 25 ms.
+const P2P_MAX_ACK_DELAY: Duration = Duration::from_millis(300);
 
 fn add_n0_discovery(mut builder: Builder) -> Builder {
     if !is_env_var_set_opt(FM_IROH_N0_DISCOVERY_ENABLE_ENV).unwrap_or(true) {
