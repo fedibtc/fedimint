@@ -315,9 +315,11 @@ where
     M: Encodable + Decodable + Serialize + DeserializeOwned + Send + 'static,
 {
     async fn send(&self, message: M) -> anyhow::Result<()> {
-        let mut bytes = Vec::new();
-
-        bincode::serialize_into(&mut bytes, &message)?;
+        // Every guardian that speaks P2P over Iroh 1.0 reads the consensus
+        // encoding first, so it can replace bincode here. It is shorter: an
+        // AlephBFT unit, the bulk of P2P traffic, frames in 3 bytes instead of
+        // bincode's 12, since the stream end already delimits the message.
+        let bytes = message.consensus_encode_to_vec();
 
         let mut sink = self.open_uni().await?;
 

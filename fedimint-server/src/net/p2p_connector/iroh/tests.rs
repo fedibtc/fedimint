@@ -2,12 +2,18 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 
 use fedimint_core::PeerId;
+use fedimint_core::config::P2PMessage;
+use fedimint_core::encoding::Encodable as _;
 use fedimint_server_core::dashboard_ui::ConnectionType;
 use iroh::{NodeAddr, SecretKey};
 use iroh_next::{RelayUrl, TransportAddr};
 
 use super::endpoint::guardian_pkarr_addr_filter;
-use super::{IP2PConnector, IrohConnector, endpoint_id_stable_to_next, secret_key_stable_to_next};
+use super::{
+    FEDIMINT_P2P_ALPN, IP2PConnector, IrohConnector, endpoint_id_stable_to_next,
+    secret_key_stable_to_next,
+};
+use crate::net::p2p_connection::{IP2PConnection, MAX_P2P_MESSAGE_SIZE};
 
 #[test]
 fn stable_identity_converts_to_same_iroh_v1_identity() {
@@ -96,6 +102,88 @@ async fn production_connectors_exchange_messages_over_direct_override() -> anyho
     drop(outgoing);
     assert!(incoming.receive().await.is_err());
     assert_eq!(incoming.close_kind(), Some("peer_closed"));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn iroh_v1_sends_consensus_encoding_and_reads_bincode() -> anyhow::Result<()> {
+    let secret_a = SecretKey::from_bytes(&[3; 32]);
+    let secret_b = SecretKey::from_bytes(&[4; 32]);
+    let node_ids = BTreeMap::from([
+        (PeerId::from(0), secret_a.public()),
+        (PeerId::from(1), secret_b.public()),
+    ]);
+    let localhost = SocketAddr::from(([127, 0, 0, 1], 0));
+    let connector_a =
+        IrohConnector::new_no_overrides(secret_a, localhost, None, Vec::new(), node_ids.clone())
+            .await?;
+    let connector_b =
+        IrohConnector::new_no_overrides(secret_b, localhost, None, Vec::new(), node_ids).await?;
+    let addr_b = iroh_next::EndpointAddr::from_parts(
+        connector_b.endpoint.id(),
+        connector_b
+            .endpoint
+            .bound_sockets()
+            .into_iter()
+            .map(TransportAddr::Ip),
+    );
+
+    let (outgoing, incoming) = tokio::try_join!(
+        async {
+            Ok::<_, anyhow::Error>(
+                connector_a
+                    .endpoint
+                    .connect(addr_b, FEDIMINT_P2P_ALPN)
+                    .await?,
+            )
+        },
+        async {
+            Ok::<_, anyhow::Error>(
+                connector_b
+                    .endpoint
+                    .accept()
+                    .await
+                    .expect("endpoint is open")
+                    .accept()?
+                    .await?,
+            )
+        },
+    )?;
+
+    // A unit-sized Aleph message goes out in the consensus encoding: variant,
+    // variant length and vector length take a byte each, where bincode spends
+    // a four byte variant and an eight byte length.
+    let unit = P2PMessage::Aleph(vec![7; 124]);
+    IP2PConnection::<P2PMessage>::send(&outgoing, unit.clone()).await?;
+    let bytes = incoming
+        .accept_uni()
+        .await?
+        .read_to_end(MAX_P2P_MESSAGE_SIZE)
+        .await?;
+    assert_eq!(bytes.len(), 3 + 124);
+    assert_eq!(bytes, unit.consensus_encode_to_vec());
+
+    // A peer that still sends bincode is understood, as before.
+    let mut bincode_bytes = Vec::new();
+    bincode::serialize_into(&mut bincode_bytes, &unit)?;
+    assert_eq!(bincode_bytes.len(), 12 + 124);
+    let mut sink = outgoing.open_uni().await?;
+    sink.write_all(&bincode_bytes).await?;
+    sink.finish()?;
+    let received = IP2PConnection::<P2PMessage>::receive(&incoming)
+        .await?
+        .read_to_end()
+        .await?;
+    assert_eq!(received, unit);
+
+    // And so is a message in the encoding sent above.
+    IP2PConnection::<P2PMessage>::send(&outgoing, P2PMessage::SessionIndex(5)).await?;
+    let received = IP2PConnection::<P2PMessage>::receive(&incoming)
+        .await?
+        .read_to_end()
+        .await?;
+    assert_eq!(received, P2PMessage::SessionIndex(5));
 
     Ok(())
 }
