@@ -8,6 +8,7 @@ use std::borrow::Cow;
 use std::net::SocketAddr;
 
 use anyhow::Context as _;
+use fedimint_connectors::iroh_metrics::{IrohEndpointMetrics, IrohEndpointRole};
 use fedimint_core::envs::{
     FM_IROH_DHT_ENABLE_ENV, FM_IROH_N0_DISCOVERY_ENABLE_ENV, FM_IROH_PKARR_PUBLISHER_ENABLE_ENV,
     FM_IROH_PKARR_RESOLVER_ENABLE_ENV, FM_IROH_RELAYS_ENABLE_ENV, is_env_var_set,
@@ -71,6 +72,9 @@ pub(super) async fn build_iroh_endpoint(
 
     builder = add_n0_discovery(builder);
 
+    let metrics = IrohEndpointMetrics::process_wide();
+    builder = builder.dns_resolver(metrics.dns_resolver(IrohEndpointRole::P2p));
+
     let transport_config = QuicTransportConfig::builder()
         .max_idle_timeout(Some(
             iroh_idle_timeout()
@@ -103,6 +107,7 @@ pub(super) async fn build_iroh_endpoint(
         endpoint_id_pkarr = %z32::encode(endpoint.id().as_bytes()),
         "Iroh P2P server endpoint"
     );
+    metrics.add_v1(IrohEndpointRole::P2p, &endpoint);
 
     Ok(endpoint)
 }

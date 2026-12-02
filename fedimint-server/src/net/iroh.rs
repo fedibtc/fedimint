@@ -1,6 +1,7 @@
 use std::net::SocketAddr;
 
 use anyhow::Context as _;
+use fedimint_connectors::iroh_metrics::{IrohEndpointMetrics, IrohEndpointRole};
 use fedimint_core::envs::{
     FM_IROH_DHT_ENABLE_ENV, FM_IROH_N0_DISCOVERY_ENABLE_ENV, FM_IROH_PKARR_PUBLISHER_ENABLE_ENV,
     FM_IROH_PKARR_RESOLVER_ENABLE_ENV, FM_IROH_RELAYS_ENABLE_ENV, is_env_var_set,
@@ -77,6 +78,9 @@ pub(crate) async fn build_iroh_v1_endpoint(
         warn!(target: LOG_NET_IROH, "Iroh 1.0 n0 discovery is disabled");
     }
 
+    let metrics = IrohEndpointMetrics::process_wide();
+    builder = builder.dns_resolver(metrics.dns_resolver(IrohEndpointRole::Api));
+
     let transport_config = QuicTransportConfig::builder()
         .max_idle_timeout(Some(
             iroh_idle_timeout()
@@ -107,6 +111,7 @@ pub(crate) async fn build_iroh_v1_endpoint(
         endpoint_id_pkarr = %z32::encode(endpoint.id().as_bytes()),
         "Iroh 1.0 API server endpoint"
     );
+    metrics.add_v1(IrohEndpointRole::Api, &endpoint);
 
     Ok(endpoint)
 }

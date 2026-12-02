@@ -289,6 +289,7 @@ lru = "0.16.3"
 macro_rules_attribute = "0.2.2"
 maud = "0.27.0"
 miniscript = "12.3.4"
+n0-error = "1.0.0"
 n0-future = "0.1.3"
 nix = "0.29.0"
 opentelemetry = "0.28.0"
@@ -431,3 +432,11 @@ lto = "thin"
 iroh-base = { git = "https://github.com/fedibtc/iroh", branch = "roboman/iroh-fedimint-0.35-fedi1" }
 iroh-fedimint = { git = "https://github.com/fedibtc/iroh", branch = "roboman/iroh-fedimint-0.35-fedi1" }
 iroh-relay = { git = "https://github.com/fedibtc/iroh", branch = "roboman/iroh-fedimint-0.35-fedi1" }
+# Fedi: iroh 1.4.1 with bounded waits in the relay actor, and the datagram and
+# QUIC address discovery counters that `fedimint_connectors::iroh_metrics`
+# exports (fedibtc/iroh `roboman/iroh-traffic-counters-1.4.1`). `iroh` uses
+# the other crates by path, so all four come from this checkout.
+iroh-1 = { git = "https://github.com/fedibtc/iroh", rev = "8d74c2edcb1cbd9530d191fead702c9e3844a452", package = "iroh" }
+iroh-base-1 = { git = "https://github.com/fedibtc/iroh", rev = "8d74c2edcb1cbd9530d191fead702c9e3844a452", package = "iroh-base" }
+iroh-dns-1 = { git = "https://github.com/fedibtc/iroh", rev = "8d74c2edcb1cbd9530d191fead702c9e3844a452", package = "iroh-dns" }
+iroh-relay-1 = { git = "https://github.com/fedibtc/iroh", rev = "8d74c2edcb1cbd9530d191fead702c9e3844a452", package = "iroh-relay" }
