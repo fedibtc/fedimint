@@ -2373,10 +2373,19 @@ impl Client {
         get_api_urls(&self.db, &self.config().await, self.iroh_enable_next).await
     }
 
+    /// Guardian API URLs to put into invite codes.
+    ///
+    /// Unlike [`Self::get_peer_urls`] these never carry an Iroh 1.x endpoint:
+    /// clients that only speak Iroh 0.35 cannot dial one, and clients that
+    /// prefer Iroh 1.x learn the endpoints from the guardians.
+    pub async fn get_invite_peer_urls(&self) -> BTreeMap<PeerId, SafeUrl> {
+        get_api_urls(&self.db, &self.config().await, false).await
+    }
+
     /// Create an invite code with the api endpoint of the given peer which can
     /// be used to download this client config
     pub async fn invite_code(&self, peer: PeerId) -> Option<InviteCode> {
-        self.get_peer_urls()
+        self.get_invite_peer_urls()
             .await
             .into_iter()
             .find_map(|(peer_id, url)| (peer == peer_id).then_some(url))

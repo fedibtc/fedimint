@@ -62,7 +62,10 @@ use crate::db::{
     ClientModuleRecoveryState, ClientPreRootSecretHashKey, InitMode, InitState,
     PendingClientConfigKey, apply_migrations_client_module_dbtx,
 };
-use crate::guardian_metadata::run_guardian_metadata_refresh_task;
+use crate::guardian_metadata::{
+    fetch_guardian_metadata_from_at_least_num_of_peers, run_guardian_metadata_refresh_task,
+    store_guardian_metadata_updates_from_peers,
+};
 use crate::meta::MetaService;
 use crate::module_init::ClientModuleInitRegistry;
 use crate::oplog::OperationLog;
@@ -378,6 +381,16 @@ impl ClientBuilder {
             dbtx.commit_tx_result().await?;
         }
 
+        if self.should_enable_iroh_next(&connectors) {
+            prefetch_guardian_metadata(
+                &connectors,
+                &db_no_decoders,
+                &config,
+                api_secret.as_deref(),
+            )
+            .await;
+        }
+
         let stopped = self.stopped;
         self.build(
             connectors,
@@ -628,6 +641,17 @@ impl ClientBuilder {
         let config = Self::config_decoded(config, &decoders)?;
         let fed_id = config.calculate_federation_id();
         let db = db_no_decoders.with_decoders(decoders.clone());
+        if let Some(p) = preview_prefetch_api_announcements {
+            // We want to fail if we were unable to figure out
+            // current addresses of peers in the federation, as it will potentially never
+            // fix itself, so it's better to fail the join explicitly.
+            let announcements = p.get().await;
+
+            // Stored before the guardian URLs are chosen below, so this session
+            // already reaches guardians at their announced URLs.
+            store_api_announcements_updates_from_peers(&db, announcements).await?
+        }
+
         let iroh_enable_next = self.should_enable_iroh_next(&connectors);
         let peer_urls = get_api_urls(&db, &config, iroh_enable_next).await;
         let api = match self.admin_creds.as_ref() {
@@ -663,15 +687,6 @@ impl ClientBuilder {
         let init_state = Self::load_init_state(&db).await;
 
         let notifier = Notifier::new();
-
-        if let Some(p) = preview_prefetch_api_announcements {
-            // We want to fail if we were unable to figure out
-            // current addresses of peers in the federation, as it will potentially never
-            // fix itself, so it's better to fail the join explicitly.
-            let announcements = p.get().await;
-
-            store_api_announcements_updates_from_peers(&db, announcements).await?
-        }
 
         if let Some(preview_prefetch_api_version_set) = preview_prefetch_api_version_set {
             match preview_prefetch_api_version_set.get_try().await {
@@ -1378,6 +1393,69 @@ impl ClientBuilder {
         }
 
         Ok(())
+    }
+}
+
+/// How long joining waits for guardian metadata before it continues with the
+/// configured guardian URLs.
+const JOIN_GUARDIAN_METADATA_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Store the guardians' signed metadata before a new client builds its API, so
+/// that its first session already reaches guardians at the Iroh 1.x endpoints
+/// they advertise. Without it, a new client would keep dialing the Iroh 0.35
+/// identities from the config until the background refresh has run and the
+/// client is opened again.
+async fn prefetch_guardian_metadata(
+    connectors: &ConnectorRegistry,
+    db: &Database,
+    config: &ClientConfig,
+    api_secret: Option<&str>,
+) {
+    let Some(guardian_pub_keys) = &config.global.broadcast_public_keys else {
+        return;
+    };
+    if !config
+        .global
+        .api_endpoints
+        .values()
+        .any(|peer_url| peer_url.url.scheme() == "iroh")
+    {
+        return;
+    }
+    let api = match DynGlobalApi::new(
+        connectors.clone(),
+        config
+            .global
+            .api_endpoints
+            .iter()
+            .map(|(peer, peer_url)| (*peer, peer_url.url.clone()))
+            .collect(),
+        api_secret,
+    ) {
+        Ok(api) => api,
+        Err(err) => {
+            debug!(target: LOG_CLIENT, err = %err.fmt_compact_anyhow(), "Cannot prefetch guardian metadata");
+            return;
+        }
+    };
+    let Ok(responses) = fedimint_core::runtime::timeout(
+        JOIN_GUARDIAN_METADATA_TIMEOUT,
+        fetch_guardian_metadata_from_at_least_num_of_peers(
+            1,
+            &api,
+            guardian_pub_keys,
+            Duration::from_millis(20),
+        ),
+    )
+    .await
+    else {
+        debug!(target: LOG_CLIENT, "Guardians sent no metadata in time; joining with configured URLs");
+        return;
+    };
+    if let Err(err) =
+        store_guardian_metadata_updates_from_peers(db, guardian_pub_keys, &responses).await
+    {
+        debug!(target: LOG_CLIENT, err = %err.fmt_compact_anyhow(), "Storing prefetched guardian metadata failed");
     }
 }
 
