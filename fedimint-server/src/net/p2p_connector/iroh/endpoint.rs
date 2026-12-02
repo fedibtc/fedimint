@@ -6,6 +6,7 @@
 
 use std::borrow::Cow;
 use std::net::SocketAddr;
+use std::time::Duration;
 
 use anyhow::Context as _;
 use fedimint_core::envs::{
@@ -18,7 +19,7 @@ use fedimint_core::util::SafeUrl;
 use fedimint_logging::LOG_NET_IROH;
 use iroh_next::address_lookup::{AddrFilter, DnsAddressLookup, PkarrPublisher, PkarrResolver};
 use iroh_next::endpoint::presets::Minimal;
-use iroh_next::endpoint::{Builder, QuicTransportConfig};
+use iroh_next::endpoint::{AckFrequencyConfig, Builder, QuicTransportConfig, VarInt};
 use iroh_next::{Endpoint, RelayMode, RelayUrl, SecretKey, TransportAddr};
 use tracing::{debug, info, warn};
 
@@ -78,6 +79,7 @@ pub(super) async fn build_iroh_endpoint(
                 .expect("idle timeout fits in IdleTimeout"),
         ))
         .keep_alive_interval(iroh_keep_alive_interval())
+        .ack_frequency_config(Some(p2p_ack_frequency()))
         .build();
 
     let endpoint = Box::pin(
@@ -106,6 +108,29 @@ pub(super) async fn build_iroh_endpoint(
 
     Ok(endpoint)
 }
+
+/// Ask P2P peers to acknowledge every [`P2P_ACK_ELICITING_THRESHOLD`]th
+/// packet, or after [`P2P_MAX_ACK_DELAY`], instead of every other packet.
+///
+/// Guardians send each other a small AlephBFT unit every round, so without
+/// this almost every packet they send is answered by an ACK-only packet of its
+/// own: in a lab federation of ten guardians, about half of all P2P packets.
+/// The QUIC ACK frequency extension is a transport parameter, so a peer
+/// without it keeps acknowledging as before.
+fn p2p_ack_frequency() -> AckFrequencyConfig {
+    let mut config = AckFrequencyConfig::default();
+    config
+        .ack_eliciting_threshold(VarInt::from_u32(P2P_ACK_ELICITING_THRESHOLD))
+        .max_ack_delay(Some(P2P_MAX_ACK_DELAY));
+    config
+}
+
+/// See [`p2p_ack_frequency`].
+const P2P_ACK_ELICITING_THRESHOLD: u32 = 10;
+
+/// See [`p2p_ack_frequency`]. noq caps the delay it asks for at the larger of
+/// the round trip time and 25 ms.
+const P2P_MAX_ACK_DELAY: Duration = Duration::from_millis(250);
 
 fn add_n0_discovery(mut builder: Builder) -> Builder {
     if !is_env_var_set_opt(FM_IROH_N0_DISCOVERY_ENABLE_ENV).unwrap_or(true) {
