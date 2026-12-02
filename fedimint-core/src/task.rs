@@ -72,10 +72,11 @@ impl TaskGroup {
     /// [`Self::join_all`]. If it won't, the parent subgroup **will not**
     /// detect any panics in the tasks spawned by the subgroup.
     pub fn make_subgroup(&self) -> Self {
-        let new_tg = match &self.inner.span {
-            Some(span) => Self::new_in_span(span.clone()),
-            None => Self::new(),
-        };
+        let new_tg = self
+            .inner
+            .span
+            .as_ref()
+            .map_or_else(Self::new, |span| Self::new_in_span(span.clone()));
         self.inner.add_subgroup(new_tg.clone());
         new_tg
     }
