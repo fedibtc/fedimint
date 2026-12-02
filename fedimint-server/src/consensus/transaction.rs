@@ -5,7 +5,7 @@ use fedimint_core::{InPoint, OutPoint};
 use fedimint_server_core::ServerModuleRegistry;
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 
-use crate::metrics::{CONSENSUS_TX_PROCESSED_INPUTS, CONSENSUS_TX_PROCESSED_OUTPUTS};
+use crate::metrics::ServerMetrics;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum TxProcessingMode {
@@ -19,13 +19,16 @@ pub async fn process_transaction_with_dbtx(
     transaction: &Transaction,
     version: CoreConsensusVersion,
     mode: TxProcessingMode,
+    metrics: &ServerMetrics,
 ) -> Result<(), TransactionError> {
     let in_count = transaction.inputs.len();
     let out_count = transaction.outputs.len();
 
+    let inputs = metrics.consensus_tx_processed_inputs.clone();
+    let outputs = metrics.consensus_tx_processed_outputs.clone();
     dbtx.on_commit(move || {
-        CONSENSUS_TX_PROCESSED_INPUTS.observe(in_count as f64);
-        CONSENSUS_TX_PROCESSED_OUTPUTS.observe(out_count as f64);
+        inputs.observe(in_count as f64);
+        outputs.observe(out_count as f64);
     });
 
     // We can not return the error here as errors are not returned in a specified

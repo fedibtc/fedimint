@@ -20,6 +20,7 @@ use fedimint_core::module::{
 };
 use fedimint_core::task::TaskGroup;
 use fedimint_core::{NumPeers, PeerId, apply, async_trait_maybe_send, dyn_newtype_define};
+use fedimint_metrics::MetricsScope;
 
 use crate::bitcoin_rpc::ServerBitcoinRpcMonitor;
 use crate::config::PeerHandleOps;
@@ -77,6 +78,7 @@ pub trait IServerModuleInit: IDynCommonModuleInit {
         our_peer_id: PeerId,
         module_api: DynModuleApi,
         server_bitcoin_rpc_monitor: ServerBitcoinRpcMonitor,
+        metrics: MetricsScope,
     ) -> anyhow::Result<DynServerModule>;
 
     fn trusted_dealer_gen(
@@ -131,6 +133,7 @@ where
     num_peers: NumPeers,
     module_api: DynModuleApi,
     server_bitcoin_rpc_monitor: ServerBitcoinRpcMonitor,
+    metrics: MetricsScope,
     // ClientModuleInitArgs needs a bound because sometimes we need
     // to pass associated-types data, so let's just put it here right away
     _marker: marker::PhantomData<S>,
@@ -166,6 +169,11 @@ where
 
     pub fn server_bitcoin_rpc_monitor(&self) -> ServerBitcoinRpcMonitor {
         self.server_bitcoin_rpc_monitor.clone()
+    }
+
+    /// Where the module registers its metrics: the guardian's scope.
+    pub fn metrics(&self) -> &MetricsScope {
+        &self.metrics
     }
 }
 /// Module Generation trait with associated types
@@ -274,6 +282,7 @@ where
         our_peer_id: PeerId,
         module_api: DynModuleApi,
         server_bitcoin_rpc_monitor: ServerBitcoinRpcMonitor,
+        metrics: MetricsScope,
     ) -> anyhow::Result<DynServerModule> {
         let module = <Self as ServerModuleInit>::init(
             self,
@@ -286,6 +295,7 @@ where
                 _marker: PhantomData,
                 module_api,
                 server_bitcoin_rpc_monitor,
+                metrics,
             },
         )
         .await?;

@@ -100,10 +100,7 @@ use crate::db::{
     TxInfoPrefix, UnconfirmedTxKey, UnconfirmedTxPrefix, UnsignedTxKey, UnsignedTxPrefix,
     VolumeBucket, VolumeBucketKey, VolumeBucketPrefix, VolumeStartKey, VolumeStartPrefix,
 };
-use crate::metrics::{
-    WALLET_BLOCK_COUNT, WALLET_INOUT_FEES_SATS, WALLET_INOUT_SATS, WALLET_PEGIN_FEES_SATS,
-    WALLET_PEGIN_SATS, WALLET_PEGOUT_FEES_SATS, WALLET_PEGOUT_SATS,
-};
+use crate::metrics::WalletMetrics;
 
 /// Maximum number of blocks the consensus block count can advance in a single
 /// consensus item to limit the work done in one `process_consensus_item` step.
@@ -323,20 +320,23 @@ impl ServerModuleInit for WalletInit {
     }
 
     async fn init(&self, args: &ServerModuleInitArgs<Self>) -> anyhow::Result<Self::Module> {
+        let metrics = WalletMetrics::new(args.metrics());
         // Eagerly register metrics so the series exist before the first transaction
         for direction in ["incoming", "outgoing"] {
-            WALLET_INOUT_SATS
+            metrics
+                .inout_sats
                 .with_label_values(&[direction])
                 .get_sample_count();
-            WALLET_INOUT_FEES_SATS
+            metrics
+                .inout_fees_sats
                 .with_label_values(&[direction])
                 .get_sample_count();
         }
-        WALLET_PEGIN_SATS.get_sample_count();
-        WALLET_PEGIN_FEES_SATS.get_sample_count();
-        WALLET_PEGOUT_SATS.get_sample_count();
-        WALLET_PEGOUT_FEES_SATS.get_sample_count();
-        WALLET_BLOCK_COUNT.get();
+        metrics.pegin_sats.get_sample_count();
+        metrics.pegin_fees_sats.get_sample_count();
+        metrics.pegout_sats.get_sample_count();
+        metrics.pegout_fees_sats.get_sample_count();
+        metrics.block_count.get();
 
         Ok(Wallet::new(
             args.cfg().to_typed()?,
@@ -344,6 +344,7 @@ impl ServerModuleInit for WalletInit {
             args.db(),
             args.task_group(),
             args.server_bitcoin_rpc_monitor(),
+            metrics,
         ))
     }
 
@@ -502,7 +503,9 @@ impl ServerModule for Wallet {
                 _ => block_count_vote.min(consensus_block_count + max_block_count_increment),
             };
 
-            WALLET_BLOCK_COUNT.set(i64::try_from(block_count_vote).unwrap_or(i64::MAX));
+            self.metrics
+                .block_count
+                .set(i64::try_from(block_count_vote).unwrap_or(i64::MAX));
 
             // With quiescence on we only propose a vote that our peers accept,
             // mirroring the checks in process_consensus_item. Proposing a redundant
@@ -713,7 +716,7 @@ impl ServerModule for Wallet {
 
         let fee = self.cfg.consensus.fee_consensus.fee(amount);
 
-        calculate_pegin_metrics(dbtx, amount, fee);
+        calculate_pegin_metrics(dbtx, amount, fee, &self.metrics);
 
         Self::count_volume(
             dbtx,
@@ -860,7 +863,7 @@ impl ServerModule for Wallet {
 
         let fee = self.cfg.consensus.fee_consensus.fee(amount);
 
-        calculate_pegout_metrics(dbtx, amount, fee);
+        calculate_pegout_metrics(dbtx, amount, fee, &self.metrics);
 
         Self::count_volume(
             dbtx,
@@ -1019,6 +1022,7 @@ pub struct Wallet {
     our_peer_id: PeerId,
     db: Database,
     btc_rpc: ServerBitcoinRpcMonitor,
+    metrics: WalletMetrics,
     /// Local, non-consensus view of the receive outputs this guardian can see
     /// ahead of the consensus output log: mempool candidates plus the receive
     /// outputs of the last [`pending::MAX_PENDING_DEPTH`] blocks, the latter
@@ -1039,6 +1043,7 @@ impl Wallet {
         db: &Database,
         task_group: &TaskGroup,
         btc_rpc: ServerBitcoinRpcMonitor,
+        metrics: WalletMetrics,
     ) -> Wallet {
         Self::spawn_broadcast_unconfirmed_txs_task(btc_rpc.clone(), db.clone(), task_group);
 
@@ -1057,6 +1062,7 @@ impl Wallet {
             btc_rpc,
             db: db.clone(),
             pending_outputs,
+            metrics,
         }
     }
 
@@ -1684,16 +1690,20 @@ fn calculate_pegin_metrics(
     dbtx: &mut DatabaseTransaction<'_>,
     amount: fedimint_core::Amount,
     fee: fedimint_core::Amount,
+    metrics: &WalletMetrics,
 ) {
+    let metrics = metrics.clone();
     dbtx.on_commit(move || {
-        WALLET_INOUT_SATS
+        metrics
+            .inout_sats
             .with_label_values(&["incoming"])
             .observe(amount.sats_f64());
-        WALLET_INOUT_FEES_SATS
+        metrics
+            .inout_fees_sats
             .with_label_values(&["incoming"])
             .observe(fee.sats_f64());
-        WALLET_PEGIN_SATS.observe(amount.sats_f64());
-        WALLET_PEGIN_FEES_SATS.observe(fee.sats_f64());
+        metrics.pegin_sats.observe(amount.sats_f64());
+        metrics.pegin_fees_sats.observe(fee.sats_f64());
     });
 }
 
@@ -1701,15 +1711,19 @@ fn calculate_pegout_metrics(
     dbtx: &mut DatabaseTransaction<'_>,
     amount: fedimint_core::Amount,
     fee: fedimint_core::Amount,
+    metrics: &WalletMetrics,
 ) {
+    let metrics = metrics.clone();
     dbtx.on_commit(move || {
-        WALLET_INOUT_SATS
+        metrics
+            .inout_sats
             .with_label_values(&["outgoing"])
             .observe(amount.sats_f64());
-        WALLET_INOUT_FEES_SATS
+        metrics
+            .inout_fees_sats
             .with_label_values(&["outgoing"])
             .observe(fee.sats_f64());
-        WALLET_PEGOUT_SATS.observe(amount.sats_f64());
-        WALLET_PEGOUT_FEES_SATS.observe(fee.sats_f64());
+        metrics.pegout_sats.observe(amount.sats_f64());
+        metrics.pegout_fees_sats.observe(fee.sats_f64());
     });
 }

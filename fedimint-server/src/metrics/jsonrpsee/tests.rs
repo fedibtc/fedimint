@@ -5,10 +5,7 @@ use fedimint_metrics::prometheus::proto::Metric;
 use futures::future::{Ready, ready};
 use jsonrpsee::types::{Id, ResponsePayload};
 
-use super::{
-    Arc, JSONRPC_API_REQUEST_DURATION_SECONDS, JSONRPC_API_REQUEST_RESPONSE_CODE, MethodResponse,
-    MetricsService, Request, RpcServiceT, UNKNOWN_METHOD,
-};
+use super::{Arc, MethodResponse, MetricsService, Request, RpcServiceT, UNKNOWN_METHOD};
 
 const REGISTERED_METHOD: &str = "metrics_test_registered";
 const UNREGISTERED_METHODS: [&str; 3] = [
@@ -39,7 +36,8 @@ fn has_method_label(metric: &Metric, method: &str) -> bool {
 }
 
 fn duration_count(method: &str) -> u64 {
-    JSONRPC_API_REQUEST_DURATION_SECONDS
+    test_metrics()
+        .jsonrpc_api_request_duration_seconds
         .collect()
         .into_iter()
         .flat_map(|family| family.metric)
@@ -49,7 +47,8 @@ fn duration_count(method: &str) -> u64 {
 }
 
 fn response_count(method: &str) -> u64 {
-    JSONRPC_API_REQUEST_RESPONSE_CODE
+    test_metrics()
+        .jsonrpc_api_request_response_code
         .collect()
         .into_iter()
         .flat_map(|family| family.metric)
@@ -63,6 +62,7 @@ async fn bounds_method_labels_for_all_jsonrpc_metrics() {
     let service = MetricsService {
         service: SuccessService,
         methods: Arc::new([REGISTERED_METHOD].into_iter().collect()),
+        metrics: test_metrics().clone(),
     };
     let duration_before = [
         duration_count(REGISTERED_METHOD),
@@ -94,4 +94,13 @@ async fn bounds_method_labels_for_all_jsonrpc_metrics() {
         assert_eq!(duration_count(method), 0);
         assert_eq!(response_count(method), 0);
     }
+}
+
+/// The process-wide server metrics, which these tests observe.
+fn test_metrics() -> &'static crate::metrics::ServerMetrics {
+    static METRICS: std::sync::LazyLock<crate::metrics::ServerMetrics> =
+        std::sync::LazyLock::new(|| {
+            crate::metrics::ServerMetrics::new(&fedimint_metrics::MetricsScope::ProcessWide)
+        });
+    &METRICS
 }

@@ -10,7 +10,7 @@ use fedimint_core::module::{ApiEndpoint, ApiError, ApiMethod, IrohApiRequest};
 use fedimint_core::task::TaskGroup;
 use fedimint_core::util::FmtCompact as _;
 use fedimint_logging::LOG_NET_API;
-use fedimint_metrics::prometheus::HistogramTimer;
+use fedimint_metrics::prometheus::{HistogramTimer, IntGauge};
 use fedimint_server_core::DynServerModule;
 use futures::FutureExt as _;
 use iroh::Endpoint;
@@ -21,10 +21,7 @@ use tracing::{error, warn};
 
 use super::api::{ConsensusApi, server_endpoints};
 use crate::connection_limits::ConnectionLimits;
-use crate::metrics::{
-    IROH_API_CONNECTION_DURATION_SECONDS, IROH_API_CONNECTION_IDLE_TIMEOUT_TOTAL,
-    IROH_API_CONNECTIONS_ACTIVE, IROH_API_REQUEST_DURATION_SECONDS, IROH_API_REQUEST_RESPONSE_CODE,
-};
+use crate::metrics::ServerMetrics;
 use crate::net::api::{HasApiContext, with_api_endpoint_timeout};
 
 /// How long an Iroh API connection may stay idle before the server closes it.
@@ -142,21 +139,23 @@ async fn acquire_iroh_api_permit(
 }
 
 struct ActiveIrohApiConnection {
+    active: IntGauge,
     _duration: HistogramTimer,
 }
 
 impl ActiveIrohApiConnection {
-    fn new() -> Self {
-        IROH_API_CONNECTIONS_ACTIVE.inc();
+    fn new(metrics: &ServerMetrics) -> Self {
+        metrics.iroh_api_connections_active.inc();
         Self {
-            _duration: IROH_API_CONNECTION_DURATION_SECONDS.start_timer(),
+            active: metrics.iroh_api_connections_active.clone(),
+            _duration: metrics.iroh_api_connection_duration_seconds.start_timer(),
         }
     }
 }
 
 impl Drop for ActiveIrohApiConnection {
     fn drop(&mut self) {
-        IROH_API_CONNECTIONS_ACTIVE.dec();
+        self.active.dec();
     }
 }
 
@@ -291,7 +290,7 @@ async fn handle_iroh_api_connection(
     version: IrohApiVersion,
 ) -> anyhow::Result<()> {
     let parallel_requests_limit = Arc::new(Semaphore::new(max_requests));
-    let _metrics = ActiveIrohApiConnection::new();
+    let _metrics = ActiveIrohApiConnection::new(&api.consensus.metrics);
 
     loop {
         let accept_result = fedimint_core::runtime::timeout(
@@ -304,7 +303,10 @@ async fn handle_iroh_api_connection(
             Ok(streams) => streams?,
             Err(_) if parallel_requests_limit.available_permits() < max_requests => continue,
             Err(_) => {
-                IROH_API_CONNECTION_IDLE_TIMEOUT_TOTAL.inc();
+                api.consensus
+                    .metrics
+                    .iroh_api_connection_idle_timeout_total
+                    .inc();
                 tracing::debug!(
                     target: LOG_NET_API,
                     version = version.log_label(),
@@ -361,6 +363,7 @@ async fn handle_iroh_api_request(
     let request = serde_json::from_slice::<IrohApiRequest>(request)?;
     let request_method = request.method.clone();
     let response = record_request_metrics(
+        &api.consensus.metrics,
         &api.core,
         &api.modules,
         &request_method,
@@ -395,6 +398,7 @@ fn metric_method<'a, C, M>(
 }
 
 async fn record_request_metrics<T, C, M>(
+    metrics: &ServerMetrics,
     core: &BTreeMap<String, C>,
     modules: &BTreeMap<ModuleInstanceId, BTreeMap<String, M>>,
     request_method: &ApiMethod,
@@ -402,7 +406,8 @@ async fn record_request_metrics<T, C, M>(
     response: impl Future<Output = Result<T, ApiError>>,
 ) -> Result<T, ApiError> {
     let method = metric_method(core, modules, request_method);
-    let timer = IROH_API_REQUEST_DURATION_SECONDS
+    let timer = metrics
+        .iroh_api_request_duration_seconds
         .with_label_values(&[method.as_ref()])
         .start_timer();
     let response = response.await;
@@ -411,7 +416,8 @@ async fn record_request_metrics<T, C, M>(
     let response_code = response
         .as_ref()
         .map_or_else(|err| err.code.to_string(), |_| "0".to_string());
-    IROH_API_REQUEST_RESPONSE_CODE
+    metrics
+        .iroh_api_request_response_code
         .with_label_values(&[method.as_ref(), response_code.as_str(), version_label])
         .inc();
 

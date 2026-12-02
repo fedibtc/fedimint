@@ -78,7 +78,7 @@ use crate::db::{
     OutgoingContractPrefix, PreimageKey, PreimagePrefix, UnixTimeVoteKey, UnixTimeVotePrefix,
     VolumeBucket, VolumeBucketKey, VolumeBucketPrefix, VolumeStartKey, VolumeStartPrefix,
 };
-use crate::metrics::{LN_FUNDED_CONTRACT_SATS, LN_OUTGOING_CONTRACT_SETTLED};
+use crate::metrics::LightningMetrics;
 
 /// Maximum number of incoming contracts a single `await_incoming_contracts`
 /// request may ask for. The endpoint is public and unauthenticated, so the
@@ -266,14 +266,17 @@ impl ServerModuleInit for LightningInit {
     }
 
     async fn init(&self, args: &ServerModuleInitArgs<Self>) -> anyhow::Result<Self::Module> {
+        let metrics = LightningMetrics::new(args.metrics());
         // Eagerly register metrics so the series exist before the first transaction
         for direction in ["incoming", "outgoing"] {
-            LN_FUNDED_CONTRACT_SATS
+            metrics
+                .funded_contract_sats
                 .with_label_values(&[direction])
                 .get_sample_count();
         }
         for outcome in ["claim", "refund", "cancel"] {
-            LN_OUTGOING_CONTRACT_SETTLED
+            metrics
+                .outgoing_contract_settled
                 .with_label_values(&[outcome])
                 .get();
         }
@@ -283,6 +286,7 @@ impl ServerModuleInit for LightningInit {
             our_peer_id: args.our_peer_id(),
             db: args.db().clone(),
             server_bitcoin_rpc_monitor: args.server_bitcoin_rpc_monitor(),
+            metrics,
         })
     }
 
@@ -436,6 +440,7 @@ pub struct Lightning {
     our_peer_id: PeerId,
     db: Database,
     server_bitcoin_rpc_monitor: ServerBitcoinRpcMonitor,
+    metrics: LightningMetrics,
 }
 
 #[apply(async_trait_maybe_send!)]
@@ -576,10 +581,9 @@ impl ServerModule for Lightning {
                     OutgoingWitness::Cancel(..) => "cancel",
                 };
 
+                let settled = self.metrics.outgoing_contract_settled.clone();
                 dbtx.on_commit(move || {
-                    LN_OUTGOING_CONTRACT_SETTLED
-                        .with_label_values(&[outcome])
-                        .inc();
+                    settled.with_label_values(&[outcome]).inc();
                 });
 
                 (pub_key, contract.amount)
@@ -645,7 +649,7 @@ impl ServerModule for Lightning {
                 dbtx.insert_new_entry(&OutgoingContractKey(outpoint), contract)
                     .await;
 
-                observe_funded_contract(dbtx, "outgoing", contract.amount);
+                observe_funded_contract(dbtx, "outgoing", contract.amount, &self.metrics);
 
                 contract.amount
             }
@@ -686,7 +690,12 @@ impl ServerModule for Lightning {
                 dbtx.insert_entry(&DecryptionKeyShareKey(outpoint), &dk_share)
                     .await;
 
-                observe_funded_contract(dbtx, "incoming", contract.commitment.amount);
+                observe_funded_contract(
+                    dbtx,
+                    "incoming",
+                    contract.commitment.amount,
+                    &self.metrics,
+                );
 
                 contract.commitment.amount
             }
@@ -1117,9 +1126,11 @@ fn observe_funded_contract(
     dbtx: &mut DatabaseTransaction<'_>,
     direction: &'static str,
     amount: Amount,
+    metrics: &LightningMetrics,
 ) {
+    let funded = metrics.funded_contract_sats.clone();
     dbtx.on_commit(move || {
-        LN_FUNDED_CONTRACT_SATS
+        funded
             .with_label_values(&[direction])
             .observe(amount.sats_f64());
     });

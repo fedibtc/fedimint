@@ -29,12 +29,7 @@ use tokio::sync::{Notify, watch};
 use tokio::time::{Instant, sleep_until, timeout};
 use tracing::{Instrument, debug, info, info_span, warn};
 
-use crate::metrics::{
-    PEER_CONNECT_COUNT, PEER_DISCONNECT_COUNT, PEER_MESSAGES_COUNT, PEER_MESSAGES_DROPPED,
-    PEER_SEND_DURATION_SECONDS, PEER_TRANSPORT_BYTES, PEER_TRANSPORT_CONGESTION_EVENTS,
-    PEER_TRANSPORT_CONGESTION_WINDOW_BYTES, PEER_TRANSPORT_LOST_PACKETS,
-    PEER_TRANSPORT_RTT_SECONDS,
-};
+use crate::metrics::ServerMetrics;
 use crate::net::p2p_connection::{DynConnectionStatusUpdates, DynP2PConnection, P2PTransportStats};
 use crate::net::p2p_connector::DynP2PConnector;
 
@@ -132,6 +127,7 @@ impl<M: Send + 'static> ReconnectP2PConnections<M> {
         status_senders: P2PStatusSenders,
         max_connection_age: Option<Duration>,
         message_order: P2PMessageOrder,
+        metrics: ServerMetrics,
     ) -> Self {
         let mut connection_senders = BTreeMap::new();
         let mut connections = BTreeMap::new();
@@ -153,6 +149,7 @@ impl<M: Send + 'static> ReconnectP2PConnections<M> {
                 max_connection_age,
                 message_order,
                 task_group,
+                metrics.clone(),
             );
 
             connection_senders.insert(peer_id, connection_sender);
@@ -239,6 +236,7 @@ struct P2PConnection<M> {
     incoming_receiver: Receiver<M>,
     our_id_str: String,
     peer_id_str: String,
+    metrics: ServerMetrics,
 }
 
 impl<M: Send + 'static> P2PConnection<M> {
@@ -252,6 +250,7 @@ impl<M: Send + 'static> P2PConnection<M> {
         max_connection_age: Option<Duration>,
         message_order: P2PMessageOrder,
         task_group: &TaskGroup,
+        metrics: ServerMetrics,
     ) -> P2PConnection<M> {
         // We use small message queues here to avoid outdated messages such as requests
         // for signed session outcomes to queue up while a peer is disconnected. The
@@ -265,13 +264,14 @@ impl<M: Send + 'static> P2PConnection<M> {
         // Start both drop counters at zero, so a scrape tells "no drops" apart
         // from "no data".
         for direction in ["outgoing", "incoming"] {
-            PEER_MESSAGES_DROPPED.with_label_values(&[
+            metrics.peer_messages_dropped.with_label_values(&[
                 our_id.to_string().as_str(),
                 &peer_id.to_string(),
                 direction,
             ]);
         }
 
+        let connection_metrics = metrics.clone();
         task_group.spawn_cancellable(
             format!("io-state-machine-{peer_id}"),
             async move {
@@ -291,6 +291,7 @@ impl<M: Send + 'static> P2PConnection<M> {
                         max_connection_age,
                         connection_deadline: None,
                         message_order,
+                        metrics: connection_metrics,
                     },
                     state: P2PConnectionSMState::Disconnected {
                         backoff: api_networking_backoff(),
@@ -312,12 +313,14 @@ impl<M: Send + 'static> P2PConnection<M> {
             incoming_receiver,
             our_id_str: our_id.to_string(),
             peer_id_str: peer_id.to_string(),
+            metrics,
         }
     }
 
     fn try_send(&self, message: M) {
         if self.outgoing_sender.try_send(message).is_err() {
-            PEER_MESSAGES_DROPPED
+            self.metrics
+                .peer_messages_dropped
                 .with_label_values(&[
                     self.our_id_str.as_str(),
                     self.peer_id_str.as_str(),
@@ -355,6 +358,7 @@ struct P2PConnectionSMCommon<M> {
     /// age; set whenever a new connection is established.
     connection_deadline: Option<Instant>,
     message_order: P2PMessageOrder,
+    metrics: ServerMetrics,
 }
 
 enum P2PConnectionSMState<M> {
@@ -498,6 +502,7 @@ impl<M: Send + 'static> P2PConnectionSMCommon<M> {
             self.connection_deadline,
             &self.our_id_str,
             &self.peer_id_str,
+            &self.metrics,
         );
         let stop_receiving = Notify::new();
 
@@ -508,6 +513,7 @@ impl<M: Send + 'static> P2PConnectionSMCommon<M> {
             self.message_order,
             &self.our_id_str,
             &self.peer_id_str,
+            &self.metrics,
         );
 
         tokio::pin!(send_loop, receive_loop);
@@ -622,6 +628,7 @@ impl<M: Send + 'static> P2PConnectionSMCommon<M> {
         connection_deadline: Option<Instant>,
         our_id_str: &str,
         peer_id_str: &str,
+        metrics: &ServerMetrics,
     ) -> SendHalt<M> {
         loop {
             // All branches are cancel-safe: `recv` on an async channel does not
@@ -643,7 +650,8 @@ impl<M: Send + 'static> P2PConnectionSMCommon<M> {
                 } => return SendHalt::MaxAge,
             };
 
-            PEER_MESSAGES_COUNT
+            metrics
+                .peer_messages_count
                 .with_label_values(&[our_id_str, peer_id_str, "outgoing"])
                 .inc();
 
@@ -652,7 +660,8 @@ impl<M: Send + 'static> P2PConnectionSMCommon<M> {
             // while keepalives hold the connection open. Bound it, so the link
             // is re-established instead of looking connected while every
             // further message is dropped.
-            let send_timer = PEER_SEND_DURATION_SECONDS
+            let send_timer = metrics
+                .peer_send_duration_seconds
                 .with_label_values(&[our_id_str, peer_id_str])
                 .start_timer();
             let sent = timeout(SEND_TIMEOUT, connection.send(message)).await;
@@ -681,6 +690,7 @@ impl<M: Send + 'static> P2PConnectionSMCommon<M> {
         message_order: P2PMessageOrder,
         our_id_str: &str,
         peer_id_str: &str,
+        metrics: &ServerMetrics,
     ) -> ReceiveHalt {
         let mut frames_in_flight = FuturesUnordered::new();
         let mut stopping = false;
@@ -698,12 +708,12 @@ impl<M: Send + 'static> P2PConnectionSMCommon<M> {
                 () = stop.notified(), if !stopping => stopping = true,
                 Some(message) = frames_in_flight.next() => match message {
                     Ok(message) => {
-                        PEER_MESSAGES_COUNT
+                        metrics.peer_messages_count
                             .with_label_values(&[our_id_str, peer_id_str, "incoming"])
                             .inc();
 
                         if incoming_sender.try_send(message).is_err() {
-                            PEER_MESSAGES_DROPPED
+                            metrics.peer_messages_dropped
                                 .with_label_values(&[our_id_str, peer_id_str, "incoming"])
                                 .inc();
                             debug!(target: LOG_NET_PEER, "Incoming message channel is full");
@@ -756,11 +766,13 @@ impl<M: Send + 'static> P2PConnectionSMCommon<M> {
             ("outgoing", current.sent_bytes, recorded.sent_bytes),
             ("incoming", current.received_bytes, recorded.received_bytes),
         ] {
-            PEER_TRANSPORT_BYTES
+            self.metrics
+                .peer_transport_bytes
                 .with_label_values(&[labels[0], labels[1], direction])
                 .inc_by(current.saturating_sub(recorded));
         }
-        PEER_TRANSPORT_LOST_PACKETS
+        self.metrics
+            .peer_transport_lost_packets
             .with_label_values(&labels)
             .inc_by(current.lost_packets.saturating_sub(recorded.lost_packets));
         // Each path counts its own events, so a path the connection
@@ -772,23 +784,34 @@ impl<M: Send + 'static> P2PConnectionSMCommon<M> {
                 events.saturating_sub(recorded.congestion_events.get(path).copied().unwrap_or(0))
             })
             .sum();
-        PEER_TRANSPORT_CONGESTION_EVENTS
+        self.metrics
+            .peer_transport_congestion_events
             .with_label_values(&labels)
             .inc_by(congestion_events);
         match current.congestion_window_bytes {
-            Some(window) => PEER_TRANSPORT_CONGESTION_WINDOW_BYTES
+            Some(window) => self
+                .metrics
+                .peer_transport_congestion_window_bytes
                 .with_label_values(&labels)
                 .set(i64::try_from(window).unwrap_or(i64::MAX)),
             None => {
-                let _ = PEER_TRANSPORT_CONGESTION_WINDOW_BYTES.remove_label_values(&labels);
+                let _ = self
+                    .metrics
+                    .peer_transport_congestion_window_bytes
+                    .remove_label_values(&labels);
             }
         }
         match connection.rtt() {
-            Some(rtt) => PEER_TRANSPORT_RTT_SECONDS
+            Some(rtt) => self
+                .metrics
+                .peer_transport_rtt_seconds
                 .with_label_values(&labels)
                 .set(rtt.as_secs_f64()),
             None => {
-                let _ = PEER_TRANSPORT_RTT_SECONDS.remove_label_values(&labels);
+                let _ = self
+                    .metrics
+                    .peer_transport_rtt_seconds
+                    .remove_label_values(&labels);
             }
         }
         *recorded = current;
@@ -817,13 +840,20 @@ impl<M: Send + 'static> P2PConnectionSMCommon<M> {
             "Disconnected from DKG peer"
         );
 
-        PEER_DISCONNECT_COUNT
+        self.metrics
+            .peer_disconnect_count
             .with_label_values(&[&self.our_id_str, &self.peer_id_str])
             .inc();
         // A disconnected peer has no current RTT or congestion window.
         let labels = [self.our_id_str.as_str(), self.peer_id_str.as_str()];
-        let _ = PEER_TRANSPORT_CONGESTION_WINDOW_BYTES.remove_label_values(&labels);
-        let _ = PEER_TRANSPORT_RTT_SECONDS.remove_label_values(&labels);
+        let _ = self
+            .metrics
+            .peer_transport_congestion_window_bytes
+            .remove_label_values(&labels);
+        let _ = self
+            .metrics
+            .peer_transport_rtt_seconds
+            .remove_label_values(&labels);
 
         P2PConnectionSMState::Disconnected {
             backoff: api_networking_backoff(),
@@ -837,7 +867,7 @@ impl<M: Send + 'static> P2PConnectionSMCommon<M> {
     ) -> Option<P2PConnectionSMState<M>> {
         tokio::select! {
             connection = self.incoming_connections.recv() => {
-                PEER_CONNECT_COUNT
+                self.metrics.peer_connect_count
                     .with_label_values(&[self.our_id_str.as_str(), self.peer_id_str.as_str(), "incoming"])
                     .inc();
 
@@ -861,7 +891,7 @@ impl<M: Send + 'static> P2PConnectionSMCommon<M> {
 
                 match self.connector.connect(self.peer_id).await {
                     Ok(connection) => {
-                        PEER_CONNECT_COUNT
+                        self.metrics.peer_connect_count
                             .with_label_values(&[self.our_id_str.as_str(), self.peer_id_str.as_str(), "outgoing"])
                             .inc();
 

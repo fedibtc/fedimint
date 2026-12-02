@@ -25,10 +25,11 @@ use fedimint_logging::LOG_TEST;
 use fedimint_rocksdb::RocksDb;
 use fedimint_server::config::ServerConfig;
 use fedimint_server::core::ServerModuleInitRegistry;
+use fedimint_server::metrics::GuardianMetrics;
 use fedimint_server::net::api::ApiSecrets;
 use fedimint_server::net::p2p::{P2PMessageOrder, ReconnectP2PConnections, p2p_status_channels};
 use fedimint_server::net::p2p_connector::{IP2PConnector, TlsTcpConnector};
-use fedimint_server::{ConnectionLimits, consensus};
+use fedimint_server::{ConnectionLimits, MetricsScope, consensus};
 use fedimint_server_core::bitcoin_rpc::DynServerBitcoinRpc;
 use fedimint_testing_core::config::local_config_gen_params;
 use tracing::info;
@@ -366,6 +367,9 @@ impl FederationTestBuilder {
 
             let (p2p_status_senders, p2p_status_receivers) = p2p_status_channels(connector.peers());
 
+            // The guardians share this process, so each keeps its metrics in
+            // its own registry, as guardians in a seats host do.
+            let metrics = GuardianMetrics::new(MetricsScope::new_guardian());
             let connections = ReconnectP2PConnections::new(
                 cfg.local.identity,
                 connector,
@@ -373,6 +377,7 @@ impl FederationTestBuilder {
                 p2p_status_senders,
                 None,
                 P2PMessageOrder::Arrival,
+                metrics.server.clone(),
             )
             .into_dyn();
 
@@ -410,6 +415,7 @@ impl FederationTestBuilder {
                         max_requests_per_connection: 100,
                     },
                     None,
+                    metrics,
                 ))
                 .await
                 .expect("Could not initialise consensus");

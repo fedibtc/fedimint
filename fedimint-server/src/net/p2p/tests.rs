@@ -17,11 +17,6 @@ use super::{
     P2PConnectionStateMachine, P2PMessageOrder, SEQUENTIAL_FRAME_READS_SWITCH,
     set_sequential_frame_reads,
 };
-use crate::metrics::{
-    PEER_MESSAGES_DROPPED, PEER_SEND_DURATION_SECONDS, PEER_TRANSPORT_BYTES,
-    PEER_TRANSPORT_CONGESTION_EVENTS, PEER_TRANSPORT_CONGESTION_WINDOW_BYTES,
-    PEER_TRANSPORT_LOST_PACKETS, PEER_TRANSPORT_RTT_SECONDS,
-};
 use crate::net::p2p_connection::{
     DynConnectionStatusUpdates, DynIP2PFrame, DynP2PConnection, IP2PConnection, IP2PFrame,
     P2PPathKey, P2PTransportStats,
@@ -244,6 +239,7 @@ impl StatusMachineHarness {
         let mut state_machine = P2PConnectionStateMachine {
             state: P2PConnectionSMState::Connected(Arc::new(connection)),
             common: P2PConnectionSMCommon {
+                metrics: test_metrics().clone(),
                 incoming_sender,
                 outgoing_receiver,
                 our_id: PeerId::from(1),
@@ -344,19 +340,33 @@ fn transport_metrics() -> TransportMetrics {
     };
     let labels = ["1", TRANSPORT_PEER];
     TransportMetrics {
-        sent_bytes: counter(&PEER_TRANSPORT_BYTES, &["1", TRANSPORT_PEER, "outgoing"]),
-        received_bytes: counter(&PEER_TRANSPORT_BYTES, &["1", TRANSPORT_PEER, "incoming"]),
-        lost_packets: counter(&PEER_TRANSPORT_LOST_PACKETS, &labels),
-        congestion_events: counter(&PEER_TRANSPORT_CONGESTION_EVENTS, &labels),
-        congestion_window_bytes: has_series(PEER_TRANSPORT_CONGESTION_WINDOW_BYTES.collect()).then(
-            || {
-                PEER_TRANSPORT_CONGESTION_WINDOW_BYTES
-                    .with_label_values(&labels)
-                    .get()
-            },
+        sent_bytes: counter(
+            &test_metrics().peer_transport_bytes,
+            &["1", TRANSPORT_PEER, "outgoing"],
         ),
-        rtt_seconds: has_series(PEER_TRANSPORT_RTT_SECONDS.collect())
-            .then(|| PEER_TRANSPORT_RTT_SECONDS.with_label_values(&labels).get()),
+        received_bytes: counter(
+            &test_metrics().peer_transport_bytes,
+            &["1", TRANSPORT_PEER, "incoming"],
+        ),
+        lost_packets: counter(&test_metrics().peer_transport_lost_packets, &labels),
+        congestion_events: counter(&test_metrics().peer_transport_congestion_events, &labels),
+        congestion_window_bytes: has_series(
+            test_metrics()
+                .peer_transport_congestion_window_bytes
+                .collect(),
+        )
+        .then(|| {
+            test_metrics()
+                .peer_transport_congestion_window_bytes
+                .with_label_values(&labels)
+                .get()
+        }),
+        rtt_seconds: has_series(test_metrics().peer_transport_rtt_seconds.collect()).then(|| {
+            test_metrics()
+                .peer_transport_rtt_seconds
+                .with_label_values(&labels)
+                .get()
+        }),
     }
 }
 
@@ -680,6 +690,7 @@ async fn receives_while_a_send_is_parked_on_flow_control() {
     let mut state_machine = P2PConnectionStateMachine {
         state: P2PConnectionSMState::Connected(Arc::new(connection)),
         common: P2PConnectionSMCommon {
+            metrics: test_metrics().clone(),
             incoming_sender,
             outgoing_receiver,
             our_id: PeerId::from(1),
@@ -757,6 +768,7 @@ async fn replacement_connection_does_not_cancel_in_flight_send() {
     let mut state_machine = P2PConnectionStateMachine {
         state: P2PConnectionSMState::Connected(Arc::new(connection)),
         common: P2PConnectionSMCommon {
+            metrics: test_metrics().clone(),
             incoming_sender,
             outgoing_receiver,
             our_id: PeerId::from(1),
@@ -917,6 +929,7 @@ async fn replacement_connection_lets_in_flight_receive_finish(message_order: P2P
     let mut state_machine = P2PConnectionStateMachine {
         state: P2PConnectionSMState::Connected(Arc::new(connection)),
         common: P2PConnectionSMCommon {
+            metrics: test_metrics().clone(),
             incoming_sender,
             outgoing_receiver,
             our_id: PeerId::from(1),
@@ -1062,6 +1075,7 @@ async fn redials_when_a_send_stalls() {
     let mut state_machine = P2PConnectionStateMachine {
         state: P2PConnectionSMState::Connected(Arc::new(UnreadConnection)),
         common: P2PConnectionSMCommon {
+            metrics: test_metrics().clone(),
             incoming_sender,
             outgoing_receiver,
             // The lower peer id redials.
@@ -1110,7 +1124,8 @@ async fn redials_when_a_send_stalls() {
 }
 
 fn dropped_messages(peer: &str, direction: &str) -> u64 {
-    PEER_MESSAGES_DROPPED
+    test_metrics()
+        .peer_messages_dropped
         .with_label_values(&["1", peer, direction])
         .get()
 }
@@ -1124,6 +1139,7 @@ fn full_outgoing_queue_counts_dropped_messages() {
     let (outgoing_sender, _outgoing_receiver) = async_channel::bounded(2);
     let (_incoming_sender, incoming_receiver) = async_channel::bounded(2);
     let connection = P2PConnection {
+        metrics: test_metrics().clone(),
         outgoing_sender,
         incoming_receiver,
         our_id_str: "1".to_owned(),
@@ -1192,6 +1208,7 @@ async fn counts_incoming_drops_and_times_sends() {
             sends_completed: sends_completed.clone(),
         })),
         common: P2PConnectionSMCommon {
+            metrics: test_metrics().clone(),
             incoming_sender,
             outgoing_receiver,
             our_id: PeerId::from(1),
@@ -1238,7 +1255,9 @@ async fn counts_incoming_drops_and_times_sends() {
     .await
     .expect("all sends complete");
 
-    let sends = PEER_SEND_DURATION_SECONDS.with_label_values(&["1", peer.as_str()]);
+    let sends = test_metrics()
+        .peer_send_duration_seconds
+        .with_label_values(&["1", peer.as_str()]);
     assert_eq!(sends.get_sample_count(), 3);
     assert!(sends.get_sample_sum() >= 0.15, "{}", sends.get_sample_sum());
     assert!(sends.get_sample_sum() < 1.0, "{}", sends.get_sample_sum());
@@ -1306,6 +1325,7 @@ impl QueuedFramesPeer {
                 frames: frame_receiver,
             })),
             common: P2PConnectionSMCommon {
+                metrics: test_metrics().clone(),
                 incoming_sender,
                 outgoing_receiver,
                 our_id: PeerId::from(1),
@@ -1431,4 +1451,13 @@ async fn sent_order_waits_for_a_stalled_frame() {
     release.notify_one();
     assert_eq!(peer.next_message().await, 1);
     assert_eq!(peer.next_message().await, 2);
+}
+
+/// The process-wide server metrics, which these tests observe.
+fn test_metrics() -> &'static crate::metrics::ServerMetrics {
+    static METRICS: std::sync::LazyLock<crate::metrics::ServerMetrics> =
+        std::sync::LazyLock::new(|| {
+            crate::metrics::ServerMetrics::new(&fedimint_metrics::MetricsScope::ProcessWide)
+        });
+    &METRICS
 }

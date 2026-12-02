@@ -46,6 +46,7 @@ use fedimint_core::session_outcome::ConsensusItem;
 use fedimint_core::task::{TaskGroup, sleep};
 use fedimint_core::util::{FmtCompact as _, SafeUrl};
 use fedimint_logging::{LOG_CONSENSUS, LOG_SERVER};
+pub use fedimint_metrics::MetricsScope;
 pub use fedimint_server_core as core;
 use fedimint_server_core::ServerModuleInitRegistry;
 use fedimint_server_core::bitcoin_rpc::DynServerBitcoinRpc;
@@ -71,7 +72,7 @@ use crate::config::io::write_server_config;
 use crate::config::setup::{ConfigGenOutcome, SetupApi};
 use crate::db::{ServerInfo, ServerInfoKey};
 use crate::fedimint_core::net::IP2PConnections;
-use crate::metrics::{initialize_gauge_metrics, spawn_backup_statistics};
+use crate::metrics::{GuardianMetrics, initialize_gauge_metrics, spawn_backup_statistics};
 use crate::net::api::announcement::start_api_announcement_service;
 use crate::net::api::pkarr_publish::start_pkarr_publish_service;
 use crate::net::p2p::{P2PMessageOrder, ReconnectP2PConnections, p2p_status_channels};
@@ -255,6 +256,7 @@ pub async fn run_with_iroh_p2p_relays_and_next_api(
     iroh_p2p_relays: Vec<SafeUrl>,
     iroh_next_api_settings: Option<IrohNextApiSettings>,
 ) -> anyhow::Result<ConsensusStop> {
+    let metrics = GuardianMetrics::new(MetricsScope::ProcessWide);
     let (cfg, connections, p2p_status_receivers) = match get_config(&data_dir)? {
         Some(cfg) => {
             let connector = if cfg.consensus.iroh_endpoints.is_empty() {
@@ -277,6 +279,7 @@ pub async fn run_with_iroh_p2p_relays_and_next_api(
                         .iter()
                         .map(|(peer, endpoints)| (*peer, endpoints.p2p_pk))
                         .collect(),
+                    &metrics.iroh,
                 )
                 .await?
                 .into_dyn()
@@ -291,6 +294,7 @@ pub async fn run_with_iroh_p2p_relays_and_next_api(
                 p2p_status_senders,
                 p2p_max_connection_age,
                 P2PMessageOrder::Arrival,
+                metrics.server.clone(),
             )
             .into_dyn();
 
@@ -309,6 +313,7 @@ pub async fn run_with_iroh_p2p_relays_and_next_api(
             auth_ui.clone(),
             auth_api.clone(),
             iroh_p2p_relays,
+            &metrics,
         ))
         .await
         .map_err(|err| {
@@ -349,6 +354,7 @@ pub async fn run_with_iroh_p2p_relays_and_next_api(
         session_timeout,
         iroh_next_api_settings,
         async { Ok(()) },
+        metrics,
     )
     .await
 }
@@ -375,6 +381,7 @@ async fn run_consensus(
     session_timeout: Duration,
     iroh_next_api_settings: Option<IrohNextApiSettings>,
     consensus_started: impl Future<Output = anyhow::Result<()>>,
+    metrics: GuardianMetrics,
 ) -> anyhow::Result<ConsensusStop> {
     let decoders = module_init_registry.decoders_strict(
         cfg.consensus
@@ -385,8 +392,8 @@ async fn run_consensus(
 
     let db = db.with_decoders(decoders);
 
-    initialize_gauge_metrics(&db).await;
-    spawn_backup_statistics(&task_group, &db);
+    initialize_gauge_metrics(&metrics.server, &db).await;
+    spawn_backup_statistics(&task_group, &db, &metrics.server);
 
     let connector_builder = ConnectorRegistry::build_from_server_defaults();
     let service_connector_builder = ConnectorRegistry::build_from_server_env();
@@ -438,6 +445,7 @@ async fn run_consensus(
         session_timeout,
         iroh_api_limits,
         iroh_next_api_settings.as_ref(),
+        metrics,
     ))
     .await?;
 
@@ -479,10 +487,12 @@ pub async fn run_driven<S>(
     p2p_max_connection_age: Option<Duration>,
     iroh_p2p_relays: Vec<SafeUrl>,
     iroh_next_api_settings: Option<IrohNextApiSettings>,
+    metrics: MetricsScope,
 ) -> anyhow::Result<ConsensusStop>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
+    let metrics = GuardianMetrics::new(metrics);
     let existing_config = if data_dir.exists() {
         match get_config_if_present_strict(&data_dir) {
             Ok(config) => config,
@@ -543,6 +553,7 @@ where
                     .iter()
                     .map(|(peer, endpoints)| (*peer, endpoints.p2p_pk))
                     .collect(),
+                &metrics.iroh,
             )
             .await?
             .into_dyn()
@@ -555,6 +566,7 @@ where
             status_senders,
             p2p_max_connection_age,
             P2PMessageOrder::Arrival,
+            metrics.server.clone(),
         )
         .into_dyn();
         (cfg, connections, status_receivers)
@@ -605,6 +617,7 @@ where
                         .iter()
                         .map(|(peer, endpoints)| (*peer, endpoints.p2p_pk))
                         .collect(),
+                    &metrics.iroh,
                 )
                 .await?
                 .into_dyn()
@@ -621,6 +634,7 @@ where
                 // DKG exchanges messages in lockstep and needs them in order.
                 // These connections also carry consensus until the next restart.
                 P2PMessageOrder::Sent,
+                metrics.server.clone(),
             )
             .into_dyn();
 
@@ -735,6 +749,7 @@ where
             );
             Ok(())
         },
+        metrics,
     )
     .await
 }
@@ -908,6 +923,7 @@ pub async fn run_config_gen(
     DynP2PConnections<P2PMessage>,
     P2PStatusReceivers,
 )> {
+    let metrics = GuardianMetrics::new(MetricsScope::ProcessWide);
     run_config_gen_with_iroh_p2p_relays(
         data_dir,
         settings,
@@ -921,6 +937,7 @@ pub async fn run_config_gen(
         auth_ui,
         auth_api,
         Vec::new(),
+        &metrics,
     )
     .await
 }
@@ -940,6 +957,7 @@ pub async fn run_config_gen_with_iroh_p2p_relays(
     auth_ui: Option<ApiAuth>,
     auth_api: Option<ApiAuth>,
     iroh_p2p_relays: Vec<SafeUrl>,
+    metrics: &GuardianMetrics,
 ) -> anyhow::Result<(
     ServerConfig,
     DynP2PConnections<P2PMessage>,
@@ -947,7 +965,7 @@ pub async fn run_config_gen_with_iroh_p2p_relays(
 )> {
     info!(target: LOG_CONSENSUS, safe_to_share = true, "Starting config gen");
 
-    initialize_gauge_metrics(&db).await;
+    initialize_gauge_metrics(&metrics.server, &db).await;
 
     let (cgp_sender, mut cgp_receiver) = tokio::sync::mpsc::channel(1);
 
@@ -972,6 +990,7 @@ pub async fn run_config_gen_with_iroh_p2p_relays(
         rpc_module,
         10,
         api_secrets.clone(),
+        &metrics.server,
     )
     .await;
 
@@ -1066,6 +1085,7 @@ pub async fn run_config_gen_with_iroh_p2p_relays(
                             .iter()
                             .map(|(peer, endpoints)| (*peer, endpoints.p2p_pk))
                             .collect(),
+                        &metrics.iroh,
                     )
                     .await
                     .map_err(|error| {
@@ -1098,6 +1118,7 @@ pub async fn run_config_gen_with_iroh_p2p_relays(
                     // DKG exchanges messages in lockstep and needs them in order.
                     // These connections also carry consensus until the next restart.
                     P2PMessageOrder::Sent,
+                    metrics.server.clone(),
                 )
                 .into_dyn();
 
@@ -1178,6 +1199,7 @@ pub async fn run_config_gen_with_iroh_p2p_relays(
                                 .iter()
                                 .map(|(peer, endpoints)| (*peer, endpoints.p2p_pk))
                                 .collect(),
+                            &metrics.iroh,
                         )
                         .await?
                         .into_dyn()
@@ -1235,6 +1257,7 @@ pub async fn run_config_gen_with_iroh_p2p_relays(
                     // A restored config skips DKG, so these connections only
                     // ever carry consensus traffic.
                     P2PMessageOrder::Arrival,
+                    metrics.server.clone(),
                 )
                 .into_dyn();
 

@@ -929,7 +929,12 @@ impl Gateway {
         self.spawn_backup_task();
         self.spawn_prune_registered_contracts_task();
         // start metrics server
-        fedimint_metrics::spawn_api_server(self.metrics_listen, self.task_group.clone()).await?;
+        fedimint_metrics::spawn_api_server(
+            self.metrics_listen,
+            vec![fedimint_metrics::REGISTRY.clone()],
+            self.task_group.clone(),
+        )
+        .await?;
         // start webserver last to avoid handling requests before fully initialized
         let handle = self.task_group.make_handle();
         run_webserver(Arc::new(self), mnemonic_receiver.resubscribe()).await?;

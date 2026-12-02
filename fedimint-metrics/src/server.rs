@@ -11,28 +11,39 @@ use axum::Router;
 use axum::http::StatusCode;
 use axum::routing::get;
 use fedimint_core::task::TaskGroup;
+use prometheus::Registry;
 use tokio::net::TcpListener;
 use tracing::{info, warn};
 
-use super::get_metrics;
+use super::encode;
 
-async fn get_metrics_handler() -> (StatusCode, String) {
-    match get_metrics() {
+fn get_metrics_handler(registries: &[Registry]) -> (StatusCode, String) {
+    let registries: Vec<&Registry> = registries.iter().collect();
+    match encode(&registries) {
         Ok(result) => (StatusCode::OK, result),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:?}")),
     }
 }
 
-/// Spawns an HTTP server that exposes Prometheus metrics on `/metrics`.
+/// Spawns an HTTP server that exposes the metrics of `registries` in
+/// Prometheus format on `/metrics`.
 ///
 /// # Errors
 ///
 /// Returns the error of binding `bind_address`.
 pub async fn spawn_api_server(
     bind_address: SocketAddr,
+    registries: Vec<Registry>,
     task_group: TaskGroup,
 ) -> std::io::Result<()> {
-    let app = Router::new().route("/metrics", get(get_metrics_handler));
+    let registries = std::sync::Arc::new(registries);
+    let app = Router::new().route(
+        "/metrics",
+        get(move || {
+            let registries = registries.clone();
+            async move { get_metrics_handler(&registries) }
+        }),
+    );
     let listener = TcpListener::bind(bind_address).await?;
 
     task_group.spawn_cancellable("Metrics Server", async move {
