@@ -47,7 +47,7 @@ pub async fn start_api_announcement_service(
 ) -> anyhow::Result<()> {
     const INITIAL_DEALY_SECONDS: u64 = 5;
     const FAILURE_RETRY_SECONDS: u64 = 60;
-    const SUCCESS_RETRY_SECONDS: u64 = 600;
+    const SUCCESS_RETRY_SECONDS: u64 = 3600;
 
     let initial_delay = if insert_signed_api_announcement_if_not_present(db, cfg).await {
         Duration::ZERO

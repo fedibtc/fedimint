@@ -90,7 +90,7 @@ pub fn start_guardian_metadata_service(
 ) {
     const INITIAL_DELAY_SECONDS: u64 = 5;
     const FAILURE_RETRY_SECONDS: u64 = 60;
-    const SUCCESS_RETRY_SECONDS: u64 = 600;
+    const SUCCESS_RETRY_SECONDS: u64 = 3600;
 
     let initial_delay = if metadata_updated {
         Duration::ZERO
