@@ -22,7 +22,6 @@ use tracing::trace;
 
 use self::endpoint::build_iroh_endpoint;
 use super::IP2PConnector;
-use crate::net::iroh_metrics::{IrohEndpointRole, register_iroh_v1_endpoint};
 use crate::net::p2p_connection::{DynP2PConnection, IP2PConnection as _};
 
 /// Parses the host and port from a url
@@ -113,7 +112,6 @@ impl IrohConnector {
             FEDIMINT_P2P_ALPN,
         )
         .await?;
-        register_iroh_v1_endpoint(IrohEndpointRole::P2p, &endpoint);
 
         Ok(Self {
             endpoint_ids: endpoint_ids
