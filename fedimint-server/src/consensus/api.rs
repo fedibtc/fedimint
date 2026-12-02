@@ -77,7 +77,7 @@ use crate::consensus::engine::{
 };
 use crate::consensus::session_cache::OutcomeFormat;
 use crate::consensus::transaction::{TxProcessingMode, process_transaction_with_dbtx};
-use crate::metrics::{BACKUP_WRITE_SIZE_BYTES, STORED_BACKUPS_COUNT};
+use crate::metrics::ServerMetrics;
 use crate::net::api::HasApiContext;
 use crate::net::api::announcement::{ApiAnnouncementKey, ApiAnnouncementPrefix, get_api_urls};
 use crate::net::p2p::{P2PConnectionState, P2PStatusReceivers};
@@ -183,6 +183,7 @@ pub struct ConsensusApi {
     pub code_version_str: String,
     pub code_version_hash: String,
     pub task_group: TaskGroup,
+    pub metrics: ServerMetrics,
 }
 
 impl ConsensusApi {
@@ -236,6 +237,7 @@ impl ConsensusApi {
             &transaction,
             self.cfg.consensus.version,
             TxProcessingMode::Submission,
+            &self.metrics,
         )
         .await
         .inspect_err(|err| {
@@ -284,6 +286,7 @@ impl ConsensusApi {
                 &transaction,
                 self.cfg.consensus.version,
                 TxProcessingMode::Submission,
+                &self.metrics,
             )
             .await
             .inspect_err(|err| {
@@ -591,9 +594,12 @@ impl ConsensusApi {
             )
             .await
             .is_some();
-        BACKUP_WRITE_SIZE_BYTES.observe(request.payload.len() as f64);
+        self.metrics
+            .backup_write_size_bytes
+            .observe(request.payload.len() as f64);
         if !overwritten {
-            dbtx.on_commit(|| STORED_BACKUPS_COUNT.inc());
+            let stored_backups_count = self.metrics.stored_backups_count.clone();
+            dbtx.on_commit(move || stored_backups_count.inc());
         }
 
         Ok(())

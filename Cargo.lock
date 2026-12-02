@@ -4699,6 +4699,7 @@ dependencies = [
  "fedimint-api-client",
  "fedimint-core",
  "fedimint-logging",
+ "fedimint-metrics",
  "futures",
  "group",
  "serde",

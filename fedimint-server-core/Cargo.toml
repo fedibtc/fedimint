@@ -23,6 +23,7 @@ bls12_381 = { workspace = true }
 fedimint-api-client = { workspace = true }
 fedimint-core = { workspace = true }
 fedimint-logging = { workspace = true }
+fedimint-metrics = { workspace = true }
 futures = { workspace = true }
 group = { workspace = true }
 serde = { workspace = true }

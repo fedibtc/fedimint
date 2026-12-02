@@ -10,8 +10,7 @@ use iroh_next::endpoint::presets::Minimal;
 use iroh_next::{EndpointAddr, RelayMode, SecretKey, TransportAddr};
 
 use super::{
-    ApiError, ApiMethod, Arc, BTreeMap, Duration, IROH_API_REQUEST_DURATION_SECONDS,
-    IROH_API_REQUEST_RESPONSE_CODE, ModuleInstanceId, Semaphore, UNKNOWN_METHOD,
+    ApiError, ApiMethod, Arc, BTreeMap, Duration, ModuleInstanceId, Semaphore, UNKNOWN_METHOD,
     VersionedIrohConnection, acquire_iroh_api_permit, metric_method, record_request_metrics,
     run_handler,
 };
@@ -27,7 +26,8 @@ fn has_method_label(metric: &Metric, method: &str) -> bool {
 }
 
 fn duration_count(method: &str) -> u64 {
-    IROH_API_REQUEST_DURATION_SECONDS
+    test_metrics()
+        .iroh_api_request_duration_seconds
         .collect()
         .into_iter()
         .flat_map(|family| family.metric)
@@ -37,7 +37,8 @@ fn duration_count(method: &str) -> u64 {
 }
 
 fn response_count(method: &str) -> u64 {
-    IROH_API_REQUEST_RESPONSE_CODE
+    test_metrics()
+        .iroh_api_request_response_code
         .collect()
         .into_iter()
         .flat_map(|family| family.metric)
@@ -62,7 +63,8 @@ fn method_series(metrics: Vec<Metric>, method: &str) -> BTreeSet<Vec<(String, St
 
 fn duration_series(method: &str) -> BTreeSet<Vec<(String, String)>> {
     method_series(
-        IROH_API_REQUEST_DURATION_SECONDS
+        test_metrics()
+            .iroh_api_request_duration_seconds
             .collect()
             .into_iter()
             .flat_map(|family| family.metric)
@@ -73,7 +75,8 @@ fn duration_series(method: &str) -> BTreeSet<Vec<(String, String)>> {
 
 fn response_series(method: &str) -> BTreeSet<Vec<(String, String)>> {
     method_series(
-        IROH_API_REQUEST_RESPONSE_CODE
+        test_metrics()
+            .iroh_api_request_response_code
             .collect()
             .into_iter()
             .flat_map(|family| family.metric)
@@ -134,6 +137,7 @@ async fn bounds_method_labels_for_all_iroh_request_metrics() {
     ];
 
     record_request_metrics(
+        test_metrics(),
         &core,
         &modules,
         &ApiMethod::Core(CORE_METHOD.to_owned()),
@@ -143,6 +147,7 @@ async fn bounds_method_labels_for_all_iroh_request_metrics() {
     .await
     .expect("registered core request succeeds");
     record_request_metrics(
+        test_metrics(),
         &core,
         &modules,
         &ApiMethod::Module(MODULE_ID, MODULE_METHOD.to_owned()),
@@ -152,7 +157,7 @@ async fn bounds_method_labels_for_all_iroh_request_metrics() {
     .await
     .expect("registered module request succeeds");
     for method in &hostile_methods {
-        record_request_metrics(&core, &modules, method, "default", async {
+        record_request_metrics(test_metrics(), &core, &modules, method, "default", async {
             Err::<(), _>(ApiError::not_found("test rejection".to_owned()))
         })
         .await
@@ -162,6 +167,7 @@ async fn bounds_method_labels_for_all_iroh_request_metrics() {
     {
         let cancelled_method = ApiMethod::Core("metrics_test_cancelled_attacker_input".to_owned());
         let cancelled = record_request_metrics(
+            test_metrics(),
             &core,
             &modules,
             &cancelled_method,
@@ -403,4 +409,13 @@ async fn iroh_v1_request_uses_shared_stream_adapter() -> anyhow::Result<()> {
     client.close().await;
     server.close().await;
     Ok(())
+}
+
+/// The process-wide server metrics, which these tests observe.
+fn test_metrics() -> &'static crate::metrics::ServerMetrics {
+    static METRICS: std::sync::LazyLock<crate::metrics::ServerMetrics> =
+        std::sync::LazyLock::new(|| {
+            crate::metrics::ServerMetrics::new(&fedimint_metrics::MetricsScope::ProcessWide)
+        });
+    &METRICS
 }

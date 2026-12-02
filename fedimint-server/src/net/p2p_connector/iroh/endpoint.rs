@@ -30,6 +30,7 @@ pub(super) async fn build_iroh_endpoint(
     iroh_dns: Option<SafeUrl>,
     iroh_relays: Vec<SafeUrl>,
     alpn: &[u8],
+    metrics: &IrohEndpointMetrics,
 ) -> anyhow::Result<Endpoint> {
     let relay_mode = if !is_env_var_set_opt(FM_IROH_RELAYS_ENABLE_ENV).unwrap_or(true) {
         warn!(target: LOG_NET_IROH, "Iroh relays are disabled");
@@ -72,7 +73,6 @@ pub(super) async fn build_iroh_endpoint(
 
     builder = add_n0_discovery(builder);
 
-    let metrics = IrohEndpointMetrics::process_wide();
     builder = builder.dns_resolver(metrics.dns_resolver(IrohEndpointRole::P2p));
 
     let transport_config = QuicTransportConfig::builder()

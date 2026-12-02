@@ -7,6 +7,7 @@ use std::net::SocketAddr;
 
 use anyhow::{Context as _, ensure};
 use async_trait::async_trait;
+use fedimint_connectors::iroh_metrics::IrohEndpointMetrics;
 use fedimint_core::PeerId;
 use fedimint_core::encoding::{Decodable, Encodable};
 use fedimint_core::envs::{FM_IROH_CONNECT_OVERRIDES_PLAIN_ENV, parse_kv_list_from_env};
@@ -61,10 +62,17 @@ impl IrohConnector {
         iroh_dns: Option<SafeUrl>,
         iroh_relays: Vec<SafeUrl>,
         node_ids: BTreeMap<PeerId, NodeId>,
+        metrics: &IrohEndpointMetrics,
     ) -> anyhow::Result<Self> {
-        let mut s =
-            Self::new_no_overrides(secret_key, p2p_bind_addr, iroh_dns, iroh_relays, node_ids)
-                .await?;
+        let mut s = Self::new_no_overrides(
+            secret_key,
+            p2p_bind_addr,
+            iroh_dns,
+            iroh_relays,
+            node_ids,
+            metrics,
+        )
+        .await?;
 
         // Overrides are `<endpoint-id>=<socket-addr>` pairs. Iroh 1.0 no longer
         // ships the `NodeTicket` format, so build the `EndpointAddr` from its
@@ -87,6 +95,7 @@ impl IrohConnector {
         iroh_dns: Option<SafeUrl>,
         iroh_relays: Vec<SafeUrl>,
         node_ids: BTreeMap<PeerId, NodeId>,
+        metrics: &IrohEndpointMetrics,
     ) -> anyhow::Result<Self> {
         let secret_key = secret_key_stable_to_next(&secret_key);
         let endpoint_ids = node_ids
@@ -110,6 +119,7 @@ impl IrohConnector {
             iroh_dns,
             iroh_relays,
             FEDIMINT_P2P_ALPN,
+            metrics,
         )
         .await?;
 

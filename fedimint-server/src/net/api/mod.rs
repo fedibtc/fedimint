@@ -111,6 +111,7 @@ pub async fn spawn<T>(
     module: RpcModule<T>,
     max_connections: u32,
     api_secrets: ApiSecrets,
+    metrics: &crate::metrics::ServerMetrics,
 ) -> ServerHandle {
     info!(target: LOG_NET_API, "Starting http api on ws://{api_bind}");
 
@@ -120,8 +121,10 @@ pub async fn spawn<T>(
         .max_connections(max_connections)
         .enable_ws_ping(PingConfig::new().ping_interval(Duration::from_secs(10)))
         .set_rpc_middleware(
-            RpcServiceBuilder::new()
-                .layer(metrics::jsonrpsee::MetricsLayer::new(module.method_names())),
+            RpcServiceBuilder::new().layer(metrics::jsonrpsee::MetricsLayer::new(
+                module.method_names(),
+                metrics.clone(),
+            )),
         )
         .set_http_middleware(builder)
         .build(&api_bind.to_string())

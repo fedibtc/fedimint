@@ -55,6 +55,57 @@ pub use server::spawn_api_server;
 pub static REGISTRY: LazyLock<Registry> =
     LazyLock::new(|| Registry::new_custom(Some("fm".into()), None).unwrap());
 
+/// Where a guardian's metrics live.
+///
+/// A process that runs one guardian keeps them in the process-wide
+/// [`REGISTRY`]. A process that runs several gives each guardian its own
+/// registry, so their metrics stay apart.
+#[derive(Clone, Debug)]
+pub enum MetricsScope {
+    /// The process-wide [`REGISTRY`].
+    ProcessWide,
+    /// A registry of the guardian's own.
+    Guardian(Registry),
+}
+
+impl MetricsScope {
+    /// A scope with a new registry, its families named like [`REGISTRY`]'s.
+    ///
+    /// # Panics
+    /// Never: the prefix is a valid metric name.
+    #[must_use]
+    pub fn new_guardian() -> Self {
+        Self::Guardian(Registry::new_custom(Some("fm".into()), None).expect("valid prefix"))
+    }
+
+    /// The registry that holds this scope's metrics.
+    #[must_use]
+    pub fn registry(&self) -> &Registry {
+        match self {
+            Self::ProcessWide => &REGISTRY,
+            Self::Guardian(registry) => registry,
+        }
+    }
+
+    /// The metrics `M` of this scope: the process-wide instance, or a new
+    /// instance registered in the guardian's registry.
+    ///
+    /// # Panics
+    /// If `M` cannot register, which only a metric registered twice causes.
+    pub fn instance<M: Clone>(
+        &self,
+        process_wide: &LazyLock<M>,
+        register: impl FnOnce(&Registry) -> prometheus::Result<M>,
+    ) -> M {
+        match self {
+            Self::ProcessWide => (**process_wide).clone(),
+            Self::Guardian(registry) => {
+                register(registry).expect("a guardian's metrics register once in its registry")
+            }
+        }
+    }
+}
+
 pub static AMOUNTS_BUCKETS_SATS: LazyLock<Vec<f64>> = LazyLock::new(|| {
     vec![
         0.0,
@@ -77,7 +128,16 @@ pub static AMOUNTS_BUCKETS_SATS: LazyLock<Vec<f64>> = LazyLock::new(|| {
 /// Never, in practice: the Prometheus text encoder only ever emits valid
 /// UTF-8.
 pub fn get_metrics() -> Result<String, prometheus::Error> {
-    let metric_families = REGISTRY.gather();
+    encode(&[&REGISTRY])
+}
+
+/// Returns the metrics of all `registries` encoded in Prometheus text format.
+///
+/// # Panics
+/// Never, in practice: the Prometheus text encoder only ever emits valid
+/// UTF-8.
+pub fn encode(registries: &[&Registry]) -> Result<String, prometheus::Error> {
+    let metric_families: Vec<_> = registries.iter().flat_map(|r| r.gather()).collect();
     let mut buffer = Vec::new();
     let encoder = TextEncoder::new();
     encoder.encode(&metric_families, &mut buffer)?;

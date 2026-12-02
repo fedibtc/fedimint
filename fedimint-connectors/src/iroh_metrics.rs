@@ -20,10 +20,10 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, LazyLock, Mutex};
 
-use fedimint_metrics::REGISTRY;
 use fedimint_metrics::prometheus::core::{Collector, Desc};
 use fedimint_metrics::prometheus::proto::MetricFamily;
 use fedimint_metrics::prometheus::{IntCounterVec, Registry, opts};
+use fedimint_metrics::{MetricsScope, REGISTRY};
 
 /// Which endpoint moved the bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -331,6 +331,11 @@ impl IrohEndpointMetrics {
     /// The instance in the process-wide [`REGISTRY`].
     pub fn process_wide() -> &'static Self {
         &PROCESS_WIDE
+    }
+
+    /// The instance of `scope`.
+    pub fn new(scope: &MetricsScope) -> Self {
+        scope.instance(&PROCESS_WIDE, Self::register)
     }
 
     fn add(&self, role: IrohEndpointRole, counters: Counters) {

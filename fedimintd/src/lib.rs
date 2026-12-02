@@ -483,8 +483,12 @@ async fn run_inner(
             url = %format!("http://{}/metrics", bind_metrics),
             "Initializing metrics server",
         );
-        if let Err(err) =
-            fedimint_metrics::spawn_api_server(*bind_metrics, root_task_group.clone()).await
+        if let Err(err) = fedimint_metrics::spawn_api_server(
+            *bind_metrics,
+            vec![fedimint_metrics::REGISTRY.clone()],
+            root_task_group.clone(),
+        )
+        .await
         {
             error!(
                 target: LOG_SERVER,
@@ -649,6 +653,7 @@ async fn run_inner(
                             .map(Duration::from_secs),
                         server_opts.iroh_p2p_relays,
                         iroh_next_api_settings,
+                        fedimint_server::MetricsScope::ProcessWide,
                     )
                     .await
                 }

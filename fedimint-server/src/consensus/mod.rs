@@ -50,6 +50,7 @@ use crate::consensus::api::ConsensusApi;
 use crate::consensus::engine::{ConsensusEngine, ConsensusStop};
 use crate::consensus::iroh_api::{IrohApiState, run_iroh_api, run_iroh_api_next};
 use crate::db::verify_server_db_integrity_dbtx;
+use crate::metrics::GuardianMetrics;
 use crate::net::api::ApiSecrets;
 use crate::net::api::announcement::get_api_urls;
 use crate::net::api::guardian_metadata::{
@@ -164,6 +165,7 @@ async fn prepare_iroh_api_endpoints(
     iroh_dns: Option<SafeUrl>,
     iroh_relays: Vec<SafeUrl>,
     iroh_next_api_settings: Option<&IrohNextApiSettings>,
+    metrics: &IrohEndpointMetrics,
 ) -> anyhow::Result<IrohApiEndpoints> {
     let legacy = if let Some(iroh_api_sk) = cfg.private.iroh_api_sk.clone() {
         let endpoint = build_iroh_endpoint(
@@ -174,7 +176,7 @@ async fn prepare_iroh_api_endpoints(
             FEDIMINT_API_ALPN,
         )
         .await?;
-        IrohEndpointMetrics::process_wide().add_v0(IrohEndpointRole::ApiV0, &endpoint);
+        metrics.add_v0(IrohEndpointRole::ApiV0, &endpoint);
         Some(endpoint)
     } else {
         None
@@ -184,7 +186,7 @@ async fn prepare_iroh_api_endpoints(
     let next = if let Some(bind) = next_bind {
         let next_api_sk = derive_iroh_v1_api_secret_key(&cfg.private.broadcast_secret_key);
         let endpoint =
-            build_iroh_v1_endpoint(next_api_sk, bind, iroh_dns, FEDIMINT_API_ALPN).await?;
+            build_iroh_v1_endpoint(next_api_sk, bind, iroh_dns, FEDIMINT_API_ALPN, metrics).await?;
         Some(endpoint)
     } else {
         None
@@ -242,6 +244,7 @@ pub async fn run(
     session_timeout: Duration,
     iroh_api_limits: ConnectionLimits,
     iroh_next_api_settings: Option<&IrohNextApiSettings>,
+    metrics: GuardianMetrics,
 ) -> anyhow::Result<ConsensusStop> {
     cfg.validate_config(&cfg.local.identity, &module_init_registry)?;
 
@@ -330,6 +333,7 @@ pub async fn run(
                         cfg.local.identity,
                         global_api.with_module(*module_id),
                         bitcoin_rpc_connection.clone(),
+                        metrics.scope.clone(),
                     )
                     .await?;
 
@@ -394,6 +398,7 @@ pub async fn run(
         code_version_str,
         code_version_hash,
         task_group: task_group.clone(),
+        metrics: metrics.server.clone(),
     };
 
     let guardian_metadata_api = prepare_guardian_metadata_service(
@@ -410,6 +415,7 @@ pub async fn run(
         iroh_dns,
         iroh_relays,
         iroh_next_api_settings,
+        &metrics.iroh,
     )
     .await?;
 
@@ -526,6 +532,7 @@ pub async fn run(
         db_checkpoint_retention,
         session_timeout,
         peer_activity: availability.activity.clone(),
+        metrics: metrics.server,
     }
     .run()
     .await?;
@@ -559,6 +566,7 @@ async fn start_consensus_api(
         rpc_module,
         cfg.max_connections,
         force_api_secrets,
+        &api.metrics,
     )
     .await
 }

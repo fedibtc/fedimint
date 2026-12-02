@@ -62,10 +62,7 @@ use crate::db::{
     BlindedSignatureShareRecoveryPrefix, DbKeyPrefix, IssuanceCounterKey, IssuanceCounterPrefix,
     NonceKey, NonceKeyPrefix, RecoveryItemKey, RecoveryItemPrefix,
 };
-use crate::metrics::{
-    MINT_INOUT_FEES_SATS, MINT_INOUT_SATS, MINT_ISSUED_ECASH_FEES_SATS, MINT_ISSUED_ECASH_SATS,
-    MINT_REDEEMED_ECASH_FEES_SATS, MINT_REDEEMED_ECASH_SATS,
-};
+use crate::metrics::MintMetrics;
 
 #[derive(Debug, Clone)]
 pub struct MintInit;
@@ -154,23 +151,27 @@ impl ServerModuleInit for MintInit {
     }
 
     async fn init(&self, args: &ServerModuleInitArgs<Self>) -> anyhow::Result<Self::Module> {
+        let metrics = MintMetrics::new(args.metrics());
         // Eagerly register metrics so the series exist before the first transaction
         for direction in ["incoming", "outgoing"] {
-            MINT_INOUT_SATS
+            metrics
+                .inout_sats
                 .with_label_values(&[direction])
                 .get_sample_count();
-            MINT_INOUT_FEES_SATS
+            metrics
+                .inout_fees_sats
                 .with_label_values(&[direction])
                 .get_sample_count();
         }
-        MINT_ISSUED_ECASH_SATS.get_sample_count();
-        MINT_ISSUED_ECASH_FEES_SATS.get_sample_count();
-        MINT_REDEEMED_ECASH_SATS.get_sample_count();
-        MINT_REDEEMED_ECASH_FEES_SATS.get_sample_count();
+        metrics.issued_ecash_sats.get_sample_count();
+        metrics.issued_ecash_fees_sats.get_sample_count();
+        metrics.redeemed_ecash_sats.get_sample_count();
+        metrics.redeemed_ecash_fees_sats.get_sample_count();
 
         Ok(args.cfg().to_typed().map(|cfg| Mint {
             cfg,
             db: args.db().clone(),
+            metrics,
         })?)
     }
 
@@ -342,6 +343,7 @@ fn dealer_sk(polynomial: &[Scalar], peer: PeerId) -> SecretKeyShare {
 pub struct Mint {
     cfg: MintConfig,
     db: Database,
+    metrics: MintMetrics,
 }
 
 impl Mint {
@@ -431,7 +433,7 @@ impl ServerModule for Mint {
         let fee = self.cfg.consensus.fee_consensus.fee(amount);
 
         if unit.is_bitcoin() {
-            calculate_mint_redeemed_ecash_metrics(dbtx, amount, fee);
+            calculate_mint_redeemed_ecash_metrics(dbtx, amount, fee, &self.metrics);
         }
 
         Ok(InputMeta {
@@ -494,7 +496,7 @@ impl ServerModule for Mint {
         let fee = self.cfg.consensus.fee_consensus.fee(amount);
 
         if unit.is_bitcoin() {
-            calculate_mint_issued_ecash_metrics(dbtx, amount, fee);
+            calculate_mint_issued_ecash_metrics(dbtx, amount, fee, &self.metrics);
         }
 
         Ok(TransactionItemAmounts {
@@ -661,16 +663,20 @@ fn calculate_mint_issued_ecash_metrics(
     dbtx: &mut DatabaseTransaction<'_>,
     amount: Amount,
     fee: Amount,
+    metrics: &MintMetrics,
 ) {
+    let metrics = metrics.clone();
     dbtx.on_commit(move || {
-        MINT_INOUT_SATS
+        metrics
+            .inout_sats
             .with_label_values(&["outgoing"])
             .observe(amount.sats_f64());
-        MINT_INOUT_FEES_SATS
+        metrics
+            .inout_fees_sats
             .with_label_values(&["outgoing"])
             .observe(fee.sats_f64());
-        MINT_ISSUED_ECASH_SATS.observe(amount.sats_f64());
-        MINT_ISSUED_ECASH_FEES_SATS.observe(fee.sats_f64());
+        metrics.issued_ecash_sats.observe(amount.sats_f64());
+        metrics.issued_ecash_fees_sats.observe(fee.sats_f64());
     });
 }
 
@@ -678,16 +684,20 @@ fn calculate_mint_redeemed_ecash_metrics(
     dbtx: &mut DatabaseTransaction<'_>,
     amount: Amount,
     fee: Amount,
+    metrics: &MintMetrics,
 ) {
+    let metrics = metrics.clone();
     dbtx.on_commit(move || {
-        MINT_INOUT_SATS
+        metrics
+            .inout_sats
             .with_label_values(&["incoming"])
             .observe(amount.sats_f64());
-        MINT_INOUT_FEES_SATS
+        metrics
+            .inout_fees_sats
             .with_label_values(&["incoming"])
             .observe(fee.sats_f64());
-        MINT_REDEEMED_ECASH_SATS.observe(amount.sats_f64());
-        MINT_REDEEMED_ECASH_FEES_SATS.observe(fee.sats_f64());
+        metrics.redeemed_ecash_sats.observe(amount.sats_f64());
+        metrics.redeemed_ecash_fees_sats.observe(fee.sats_f64());
     });
 }
 

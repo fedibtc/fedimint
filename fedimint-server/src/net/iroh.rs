@@ -34,6 +34,7 @@ pub(crate) async fn build_iroh_v1_endpoint(
     bind_addr: SocketAddr,
     iroh_dns: Option<SafeUrl>,
     alpn: &[u8],
+    metrics: &IrohEndpointMetrics,
 ) -> anyhow::Result<Endpoint> {
     let relay_mode = if is_env_var_set_opt(FM_IROH_RELAYS_ENABLE_ENV).unwrap_or(true) {
         RelayMode::Default
@@ -78,7 +79,6 @@ pub(crate) async fn build_iroh_v1_endpoint(
         warn!(target: LOG_NET_IROH, "Iroh 1.0 n0 discovery is disabled");
     }
 
-    let metrics = IrohEndpointMetrics::process_wide();
     builder = builder.dns_resolver(metrics.dns_resolver(IrohEndpointRole::Api));
 
     let transport_config = QuicTransportConfig::builder()

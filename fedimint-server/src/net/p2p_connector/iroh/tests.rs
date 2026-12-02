@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 
+use fedimint_connectors::iroh_metrics::IrohEndpointMetrics;
 use fedimint_core::PeerId;
 use fedimint_server_core::dashboard_ui::ConnectionType;
 use iroh::{NodeAddr, SecretKey};
@@ -64,11 +65,19 @@ async fn production_connectors_exchange_messages_over_direct_override() -> anyho
         None,
         Vec::new(),
         node_ids.clone(),
+        IrohEndpointMetrics::process_wide(),
     )
     .await?;
     let bind_addr = SocketAddr::from(([127, 0, 0, 1], 0));
-    let connector_b =
-        IrohConnector::new_no_overrides(secret_b, bind_addr, None, Vec::new(), node_ids).await?;
+    let connector_b = IrohConnector::new_no_overrides(
+        secret_b,
+        bind_addr,
+        None,
+        Vec::new(),
+        node_ids,
+        IrohEndpointMetrics::process_wide(),
+    )
+    .await?;
     let bound_sockets = connector_b.endpoint.bound_sockets();
     assert_eq!(bound_sockets.len(), 1);
     assert_eq!(bound_sockets[0].ip(), bind_addr.ip());

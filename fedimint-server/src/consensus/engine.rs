@@ -54,13 +54,7 @@ use crate::consensus::debug::{DebugConsensusItem, DebugConsensusItemCompact};
 use crate::consensus::outcome_download::ObservedFederationApi;
 use crate::consensus::peer_availability::PeerActivity;
 use crate::consensus::transaction::{TxProcessingMode, process_transaction_with_dbtx};
-use crate::metrics::{
-    CONSENSUS_ITEM_COMMIT_DURATION_SECONDS, CONSENSUS_ITEM_PROCESSING_DURATION_SECONDS,
-    CONSENSUS_ITEM_PROCESSING_MODULE_AUDIT_DURATION_SECONDS, CONSENSUS_ITEMS_PROCESSED_TOTAL,
-    CONSENSUS_ORDERING_LATENCY_SECONDS, CONSENSUS_PEER_CONTRIBUTION_SESSION_IDX,
-    CONSENSUS_SESSION_COUNT, CONSENSUS_SESSIONS_COMPLETED,
-    CONSENSUS_TRANSACTION_ORDERING_LATENCY_SECONDS,
-};
+use crate::metrics::ServerMetrics;
 
 // The name of the directory where the database checkpoints are stored.
 const DB_CHECKPOINTS_DIR: &str = "db_checkpoints";
@@ -165,6 +159,7 @@ pub struct ConsensusEngine {
     pub db_checkpoint_retention: u64,
     pub session_timeout: Duration,
     pub peer_activity: Arc<std::sync::Mutex<PeerActivity>>,
+    pub metrics: ServerMetrics,
 }
 
 impl ConsensusEngine {
@@ -197,7 +192,9 @@ impl ConsensusEngine {
         while !task_handle.is_shutting_down() {
             let session_index = self.get_finished_session_count().await;
 
-            CONSENSUS_SESSION_COUNT.set(session_index as i64);
+            self.metrics
+                .consensus_session_count
+                .set(session_index as i64);
 
             let mut item_index = self.pending_accepted_items().await.len() as u64;
 
@@ -237,7 +234,8 @@ impl ConsensusEngine {
 
             self.checkpoint_database(session_index);
 
-            CONSENSUS_SESSIONS_COMPLETED
+            self.metrics
+                .consensus_sessions_completed
                 .with_label_values(&[SessionCompletion::OwnSignatures.as_str()])
                 .inc();
 
@@ -265,7 +263,9 @@ impl ConsensusEngine {
             SessionCompletion::PeerOutcomeAfterSigning,
             SessionCompletion::PeerOutcomeWhileOrdering,
         ] {
-            CONSENSUS_SESSIONS_COMPLETED.with_label_values(&[path.as_str()]);
+            self.metrics
+                .consensus_sessions_completed
+                .with_label_values(&[path.as_str()]);
         }
 
         self.initialize_checkpoint_directory(self.get_finished_session_count().await)?;
@@ -273,7 +273,9 @@ impl ConsensusEngine {
         while !task_handle.is_shutting_down() {
             let session_index = self.get_finished_session_count().await;
 
-            CONSENSUS_SESSION_COUNT.set(session_index as i64);
+            self.metrics
+                .consensus_session_count
+                .set(session_index as i64);
 
             let is_recovery = self.is_recovery().await;
 
@@ -482,7 +484,8 @@ impl ConsensusEngine {
             "Our created signed session outcome fails validation"
         );
 
-        CONSENSUS_SESSIONS_COMPLETED
+        self.metrics
+            .consensus_sessions_completed
             .with_label_values(&[completion.as_str()])
             .inc();
 
@@ -568,12 +571,12 @@ impl ConsensusEngine {
 
                                     self.ord_latency_sender.send_replace(Some(latency));
 
-                                    CONSENSUS_ORDERING_LATENCY_SECONDS.observe(timestamp.elapsed().as_secs_f64());
+                                    self.metrics.consensus_ordering_latency_seconds.observe(timestamp.elapsed().as_secs_f64());
 
                                     if items.as_ref().is_ok_and(|items| {
                                         items.iter().any(|item| matches!(item, ConsensusItem::Transaction(..)))
                                     }) {
-                                        CONSENSUS_TRANSACTION_ORDERING_LATENCY_SECONDS.observe(timestamp.elapsed().as_secs_f64());
+                                        self.metrics.consensus_transaction_ordering_latency_seconds.observe(timestamp.elapsed().as_secs_f64());
                                     }
                                 }
                                 Err(err) => {
@@ -1063,7 +1066,9 @@ impl ConsensusEngine {
     ) -> anyhow::Result<()> {
         let _timing /* logs on drop */ = timing::TimeReporter::new("process_consensus_item").level(Level::TRACE);
 
-        let timing_prom = CONSENSUS_ITEM_PROCESSING_DURATION_SECONDS
+        let timing_prom = self
+            .metrics
+            .consensus_item_processing_duration_seconds
             .with_label_values(&[&peer.to_usize().to_string()])
             .start_timer();
 
@@ -1079,7 +1084,8 @@ impl ConsensusEngine {
             .expect("No ci status sender for peer")
             .send_replace(Some(session_index));
 
-        CONSENSUS_PEER_CONTRIBUTION_SESSION_IDX
+        self.metrics
+            .consensus_peer_contribution_session_idx
             .with_label_values(&[
                 &self.cfg.local.identity.to_usize().to_string(),
                 &peer.to_usize().to_string(),
@@ -1201,7 +1207,9 @@ impl ConsensusEngine {
             let _module_audit_timing =
                 TimeReporter::new(format!("audit module {module_instance_id}")).level(Level::TRACE);
 
-            let timing_prom = CONSENSUS_ITEM_PROCESSING_MODULE_AUDIT_DURATION_SECONDS
+            let timing_prom = self
+                .metrics
+                .consensus_item_processing_module_audit_duration_seconds
                 .with_label_values(&[
                     MODULE_INSTANCE_ID_GLOBAL.to_string().as_str(),
                     kind.as_str(),
@@ -1231,7 +1239,10 @@ impl ConsensusEngine {
             "Balance sheet of the fed has gone negative, this should never happen! {audit}"
         );
 
-        let commit_timer = CONSENSUS_ITEM_COMMIT_DURATION_SECONDS.start_timer();
+        let commit_timer = self
+            .metrics
+            .consensus_item_commit_duration_seconds
+            .start_timer();
         let committed = dbtx.commit_tx_result().await;
         commit_timer.observe_duration();
         committed?;
@@ -1241,7 +1252,8 @@ impl ConsensusEngine {
         // Counted here rather than in the caller so that only an attempt that actually
         // committed is counted: the replay and rejection paths above return early, and
         // a failed attempt loops back around to a fresh transaction.
-        CONSENSUS_ITEMS_PROCESSED_TOTAL
+        self.metrics
+            .consensus_items_processed_total
             .with_label_values(&[&peer.to_usize().to_string()])
             .inc();
 
@@ -1296,6 +1308,7 @@ impl ConsensusEngine {
                     &transaction,
                     self.cfg.consensus.version,
                     TxProcessingMode::Consensus,
+                    &self.metrics,
                 )
                 .await
                 .map_err(|error| anyhow!(error.to_string()))?;
