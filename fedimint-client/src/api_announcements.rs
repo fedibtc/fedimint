@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use anyhow::{Context, bail};
 use fedimint_api_client::api::DynGlobalApi;
-use fedimint_connectors::iroh_next_endpoint_url;
+use fedimint_api_client::guardian_api_url;
 use fedimint_core::config::ClientConfig;
 use fedimint_core::db::{Database, IDatabaseTransactionOpsCoreTyped};
 use fedimint_core::encoding::{Decodable, Encodable};
@@ -18,7 +18,7 @@ use fedimint_core::util::{FmtCompactAnyhow as _, SafeUrl};
 use fedimint_core::{NumPeersExt as _, PeerId, impl_db_lookup, impl_db_record};
 use fedimint_logging::LOG_CLIENT;
 use futures::stream::{FuturesUnordered, StreamExt as _};
-use tracing::{debug, warn};
+use tracing::debug;
 
 use crate::Client;
 use crate::db::DbKeyPrefix;
@@ -255,56 +255,21 @@ pub async fn get_api_urls(
         .collect()
         .await;
 
-    // For each peer: prefer guardian metadata, then API announcement, then config.
-    // When the client supports iroh-next and the guardian advertises an
-    // iroh-next endpoint, replace the original iroh:// identity with the
-    // advertised identity. The original identity is not retained as a fallback.
     cfg.global
         .api_endpoints
         .iter()
         .filter_map(|(peer_id, peer_url)| {
-            let metadata = guardian_metadata.get(peer_id);
-
-            let mut url = metadata
-                .and_then(|m| m.guardian_metadata().api_urls.first().cloned())
-                .or_else(|| {
-                    api_announcements
-                        .get(peer_id)
-                        .map(|a| a.api_announcement.api_url.clone())
-                })
-                .unwrap_or_else(|| peer_url.url.clone());
-
-            // If the resolved URL is iroh:// and iroh-next endpoint preference is
-            // enabled, swap in the advertised iroh-next endpoint.
-            if url.scheme() == "iroh"
-                && client_iroh_next_enabled
-                && let Some(m) = metadata
-            {
-                let gm = m.guardian_metadata();
-                if let Some(endpoint) = &gm.iroh_next_endpoint {
-                    match iroh_next_endpoint_url(endpoint) {
-                        Ok(next_url) => {
-                            debug!(
-                                target: LOG_CLIENT,
-                                %peer_id,
-                                %next_url,
-                                "Using iroh-next endpoint from guardian metadata",
-                            );
-                            url = next_url;
-                        }
-                        Err(err) => {
-                            warn!(
-                                target: LOG_CLIENT,
-                                %peer_id,
-                                err = %err.fmt_compact_anyhow(),
-                                "Ignoring peer with invalid advertised iroh-next endpoint",
-                            );
-                            return None;
-                        }
-                    }
-                }
-            }
-
+            let url = guardian_api_url(
+                *peer_id,
+                &peer_url.url,
+                guardian_metadata
+                    .get(peer_id)
+                    .map(SignedGuardianMetadata::guardian_metadata),
+                api_announcements
+                    .get(peer_id)
+                    .map(|a| &a.api_announcement.api_url),
+                client_iroh_next_enabled,
+            )?;
             Some((*peer_id, url))
         })
         .collect()

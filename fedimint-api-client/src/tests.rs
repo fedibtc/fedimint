@@ -1,0 +1,137 @@
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use fedimint_core::PeerId;
+use fedimint_core::net::guardian_metadata::GuardianMetadata;
+use fedimint_core::secp256k1::{self, Keypair, SECP256K1};
+use fedimint_core::util::SafeUrl;
+
+use super::{guardian_api_url, verify_guardian_metadata};
+
+const STABLE_ENDPOINT_ID: &str = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+const NEXT_ENDPOINT_ID: &str = "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c";
+
+fn url(url: &str) -> SafeUrl {
+    SafeUrl::parse(url).expect("valid URL")
+}
+
+fn stable_url() -> SafeUrl {
+    url(&format!("iroh://{STABLE_ENDPOINT_ID}"))
+}
+
+fn next_url() -> SafeUrl {
+    url(&format!("iroh://{NEXT_ENDPOINT_ID}/v1"))
+}
+
+fn metadata(api_url: SafeUrl, next_endpoint: Option<&str>) -> GuardianMetadata {
+    let mut metadata = GuardianMetadata::new(vec![api_url], "pkarr-id".to_owned(), 1);
+    metadata.iroh_next_endpoint = next_endpoint.map(str::to_owned);
+    metadata
+}
+
+#[test]
+fn advertised_endpoint_replaces_the_iroh_identity_only_when_enabled() {
+    let peer = PeerId::from(0);
+    let advertised = metadata(stable_url(), Some(NEXT_ENDPOINT_ID));
+
+    assert_eq!(
+        guardian_api_url(peer, &stable_url(), Some(&advertised), None, true),
+        Some(next_url())
+    );
+    assert_eq!(
+        guardian_api_url(peer, &stable_url(), Some(&advertised), None, false),
+        Some(stable_url())
+    );
+    // A guardian that advertises no Iroh 1.x endpoint stays on its Iroh 0.35
+    // identity.
+    assert_eq!(
+        guardian_api_url(
+            peer,
+            &stable_url(),
+            Some(&metadata(stable_url(), None)),
+            None,
+            true
+        ),
+        Some(stable_url())
+    );
+    assert_eq!(
+        guardian_api_url(peer, &stable_url(), None, None, true),
+        Some(stable_url())
+    );
+}
+
+#[test]
+fn metadata_url_wins_over_announcement_and_config() {
+    let peer = PeerId::from(0);
+    let configured = url("wss://configured.example/ws/");
+    let announced = url("wss://announced.example/ws/");
+    let from_metadata = url("wss://metadata.example/ws/");
+
+    assert_eq!(
+        guardian_api_url(peer, &configured, None, Some(&announced), true),
+        Some(announced.clone())
+    );
+    assert_eq!(
+        guardian_api_url(
+            peer,
+            &configured,
+            Some(&metadata(from_metadata.clone(), Some(NEXT_ENDPOINT_ID))),
+            Some(&announced),
+            true
+        ),
+        // Not an iroh URL, so the advertised Iroh 1.x endpoint is not used.
+        Some(from_metadata)
+    );
+}
+
+#[test]
+fn invalid_advertised_endpoint_drops_the_guardian() {
+    let advertised = metadata(stable_url(), Some("not-an-endpoint-id"));
+
+    assert_eq!(
+        guardian_api_url(
+            PeerId::from(0),
+            &stable_url(),
+            Some(&advertised),
+            None,
+            true
+        ),
+        None
+    );
+}
+
+#[test]
+fn metadata_set_with_one_forged_entry_is_rejected() {
+    let ctx = secp256k1::Secp256k1::new();
+    let guardian_0 = Keypair::new(&ctx, &mut secp256k1::rand::thread_rng());
+    let guardian_1 = Keypair::new(&ctx, &mut secp256k1::rand::thread_rng());
+    let keys = BTreeMap::from([
+        (PeerId::from(0), guardian_0.public_key()),
+        (PeerId::from(1), guardian_1.public_key()),
+    ]);
+    let now = Duration::from_secs(1_000);
+    let signed_by =
+        |keypair: &Keypair| metadata(stable_url(), Some(NEXT_ENDPOINT_ID)).sign(SECP256K1, keypair);
+
+    let genuine = BTreeMap::from([
+        (PeerId::from(0), signed_by(&guardian_0)),
+        (PeerId::from(1), signed_by(&guardian_1)),
+    ]);
+    assert_eq!(
+        verify_guardian_metadata(genuine, &keys, now)
+            .expect("all entries are signed by their guardians")
+            .len(),
+        2
+    );
+
+    // Guardian 0 signs metadata that claims to be guardian 1's, pointing the
+    // client at an endpoint of its choosing.
+    let forged = BTreeMap::from([
+        (PeerId::from(0), signed_by(&guardian_0)),
+        (PeerId::from(1), signed_by(&guardian_0)),
+    ]);
+    assert!(verify_guardian_metadata(forged, &keys, now).is_err());
+
+    let unknown_guardian = BTreeMap::from([(PeerId::from(2), signed_by(&guardian_0))]);
+    assert!(verify_guardian_metadata(unknown_guardian, &keys, now).is_err());
+}
