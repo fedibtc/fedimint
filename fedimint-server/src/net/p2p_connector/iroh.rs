@@ -15,6 +15,7 @@ use fedimint_core::util::SafeUrl;
 use fedimint_logging::LOG_NET_IROH;
 use fedimint_server_core::dashboard_ui::ConnectionType;
 use iroh::{NodeAddr, NodeId, SecretKey};
+use iroh_next::endpoint::ConnectOptions;
 use iroh_next::{Endpoint, EndpointAddr, EndpointId, TransportAddr};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -55,6 +56,12 @@ pub struct IrohConnector {
 
 pub(crate) const FEDIMINT_P2P_ALPN: &[u8] = b"FEDIMINT_P2P_ALPN";
 
+/// The P2P protocol of [`FEDIMINT_P2P_ALPN`] with each message in a compact
+/// frame, see [`crate::net::p2p_connection::compact`]. Guardians offer both and
+/// accept both, preferring this one, so a peer that only knows
+/// [`FEDIMINT_P2P_ALPN`] keeps talking it.
+pub(crate) const FEDIMINT_P2P_ALPN_COMPACT: &[u8] = b"FEDIMINT_P2P_ALPN_COMPACT";
+
 impl IrohConnector {
     pub async fn new(
         secret_key: SecretKey,
@@ -71,7 +78,8 @@ impl IrohConnector {
         // ships the `NodeTicket` format, so build the `EndpointAddr` from its
         // parts to keep the wire format version agnostic. Pre-0.12 guardians
         // read the `NodeTicket`-format
-        // `FM_IROH_CONNECT_OVERRIDES` instead; devimint emits both side by side.
+        // `FM_IROH_CONNECT_OVERRIDES` instead; devimint emits both side by
+        // side.
         for (k, v) in
             parse_kv_list_from_env::<EndpointId, SocketAddr>(FM_IROH_CONNECT_OVERRIDES_PLAIN_ENV)
         {
@@ -110,7 +118,12 @@ impl IrohConnector {
             bind_addr,
             iroh_dns,
             iroh_relays,
-            FEDIMINT_P2P_ALPN,
+            // The accepting side picks the first of these that the
+            // connecting side offers.
+            vec![
+                FEDIMINT_P2P_ALPN_COMPACT.to_vec(),
+                FEDIMINT_P2P_ALPN.to_vec(),
+            ],
         )
         .await?;
         register_iroh_v1_endpoint(IrohEndpointRole::P2p, &endpoint);
@@ -168,19 +181,23 @@ where
             .get(&peer)
             .expect("No endpoint id found for peer");
 
-        let connection = match self.connection_overrides.get(&endpoint_id) {
+        let endpoint_addr = match self.connection_overrides.get(&endpoint_id) {
             Some(endpoint_addr) => {
                 trace!(target: LOG_NET_IROH, %endpoint_id, "Using a connectivity override for connection");
-                self.endpoint
-                    .connect(endpoint_addr.clone(), FEDIMINT_P2P_ALPN)
-                    .await?
+                endpoint_addr.clone()
             }
-            None => {
-                self.endpoint
-                    .connect(endpoint_id, FEDIMINT_P2P_ALPN)
-                    .await?
-            }
+            None => EndpointAddr::from(endpoint_id),
         };
+
+        let connection = self
+            .endpoint
+            .connect_with_opts(
+                endpoint_addr,
+                FEDIMINT_P2P_ALPN_COMPACT,
+                ConnectOptions::new().with_additional_alpns(vec![FEDIMINT_P2P_ALPN.to_vec()]),
+            )
+            .await?
+            .await?;
 
         Ok(connection.into_dyn())
     }

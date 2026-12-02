@@ -1,3 +1,4 @@
+pub mod compact;
 #[cfg(test)]
 mod tests;
 
@@ -22,6 +23,8 @@ use serde::de::DeserializeOwned;
 use tokio::net::TcpStream;
 use tokio_rustls::TlsStream;
 use tokio_util::codec::{Framed, LengthDelimitedCodec};
+
+use crate::net::p2p_connector::FEDIMINT_P2P_ALPN_COMPACT;
 
 /// Maximum size of a p2p message in bytes. The largest message we expect to
 /// receive is a signed session outcome.
@@ -309,6 +312,29 @@ where
     }
 }
 
+/// Whether the peer agreed to [`compact`] frames on `connection`.
+fn is_compact(connection: &IrohV1Connection) -> bool {
+    connection.alpn() == FEDIMINT_P2P_ALPN_COMPACT
+}
+
+/// A frame on a connection that negotiated [`compact`] frames.
+struct CompactFrame(IrohV1RecvStream);
+
+#[async_trait]
+impl<M> IP2PFrame<M> for CompactFrame
+where
+    M: Decodable + Send + 'static,
+{
+    async fn read_to_end(&mut self) -> anyhow::Result<M> {
+        let frame = self.0.read_to_end(MAX_P2P_MESSAGE_SIZE).await?;
+
+        Ok(M::consensus_decode_whole(
+            &compact::decode(&frame)?,
+            &ModuleDecoderRegistry::default(),
+        )?)
+    }
+}
+
 #[async_trait]
 impl<M> IP2PConnection<M> for IrohV1Connection
 where
@@ -320,6 +346,11 @@ where
         // AlephBFT unit, the bulk of P2P traffic, frames in 3 bytes instead of
         // bincode's 12, since the stream end already delimits the message.
         let bytes = message.consensus_encode_to_vec();
+        let bytes = if is_compact(self) {
+            compact::encode(bytes)
+        } else {
+            bytes
+        };
 
         let mut sink = self.open_uni().await?;
 
@@ -331,7 +362,13 @@ where
     }
 
     async fn receive(&self) -> anyhow::Result<DynIP2PFrame<M>> {
-        Ok(self.accept_uni().await?.into_dyn())
+        let stream = self.accept_uni().await?;
+
+        Ok(if is_compact(self) {
+            CompactFrame(stream).into_dyn()
+        } else {
+            stream.into_dyn()
+        })
     }
 
     fn close_kind(&self) -> Option<&'static str> {
