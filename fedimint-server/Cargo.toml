@@ -44,9 +44,12 @@ hex = { workspace = true }
 hyper = { workspace = true }
 iroh = { workspace = true, features = [
     "discovery-pkarr-dht",
+    "metrics",
 ], default-features = false }
 iroh-mainline-address-lookup = { workspace = true }
-iroh-next = { workspace = true, default-features = false }
+iroh-next = { workspace = true, default-features = false, features = [
+    "metrics",
+] }
 iroh-relay = { workspace = true, default-features = false }
 itertools = { workspace = true }
 jsonrpsee = { workspace = true, features = ["server"] }

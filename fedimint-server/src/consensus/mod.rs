@@ -55,6 +55,9 @@ use crate::net::api::guardian_metadata::{
     prepare_guardian_metadata_service, reconcile_guardian_metadata, start_guardian_metadata_service,
 };
 use crate::net::iroh::{build_iroh_v1_endpoint, derive_iroh_v1_api_secret_key};
+use crate::net::iroh_metrics::{
+    IrohEndpointRole, register_iroh_v0_endpoint, register_iroh_v1_endpoint,
+};
 use crate::net::p2p::P2PStatusReceivers;
 use crate::{DashboardUiRouter, IrohNextApiSettings, net, update_server_info_version_dbtx};
 
@@ -165,16 +168,16 @@ async fn prepare_iroh_api_endpoints(
     iroh_next_api_settings: Option<&IrohNextApiSettings>,
 ) -> anyhow::Result<IrohApiEndpoints> {
     let legacy = if let Some(iroh_api_sk) = cfg.private.iroh_api_sk.clone() {
-        Some(
-            build_iroh_endpoint(
-                iroh_api_sk,
-                api_bind,
-                iroh_dns.clone(),
-                iroh_relays,
-                FEDIMINT_API_ALPN,
-            )
-            .await?,
+        let endpoint = build_iroh_endpoint(
+            iroh_api_sk,
+            api_bind,
+            iroh_dns.clone(),
+            iroh_relays,
+            FEDIMINT_API_ALPN,
         )
+        .await?;
+        register_iroh_v0_endpoint(IrohEndpointRole::ApiV0, &endpoint);
+        Some(endpoint)
     } else {
         None
     };
@@ -182,7 +185,10 @@ async fn prepare_iroh_api_endpoints(
     let next_bind = resolve_iroh_next_api_bind(api_bind, iroh_next_api_settings)?;
     let next = if let Some(bind) = next_bind {
         let next_api_sk = derive_iroh_v1_api_secret_key(&cfg.private.broadcast_secret_key);
-        Some(build_iroh_v1_endpoint(next_api_sk, bind, iroh_dns, FEDIMINT_API_ALPN).await?)
+        let endpoint =
+            build_iroh_v1_endpoint(next_api_sk, bind, iroh_dns, FEDIMINT_API_ALPN).await?;
+        register_iroh_v1_endpoint(IrohEndpointRole::Api, &endpoint);
+        Some(endpoint)
     } else {
         None
     };
