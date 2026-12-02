@@ -617,3 +617,94 @@ fn passwordless_config_artifacts_are_preserved_and_refused() {
         b"existing salt"
     );
 }
+
+/// A Bitcoin backend the guardian must not reach before its setup has
+/// parameters.
+#[derive(Debug)]
+struct UnreachableBitcoin;
+
+#[async_trait::async_trait]
+impl fedimint_server_core::bitcoin_rpc::IServerBitcoinRpc for UnreachableBitcoin {
+    fn get_bitcoin_rpc_config(&self) -> fedimint_core::envs::BitcoinRpcConfig {
+        unreachable!("setup was rejected before any backend call")
+    }
+
+    fn get_url(&self) -> fedimint_core::util::SafeUrl {
+        unreachable!("setup was rejected before any backend call")
+    }
+
+    async fn get_block_count(&self) -> anyhow::Result<u64> {
+        unreachable!("setup was rejected before any backend call")
+    }
+
+    async fn get_block_hash(&self, _height: u64) -> anyhow::Result<bitcoin::BlockHash> {
+        unreachable!("setup was rejected before any backend call")
+    }
+
+    async fn get_block(&self, _hash: &bitcoin::BlockHash) -> anyhow::Result<bitcoin::Block> {
+        unreachable!("setup was rejected before any backend call")
+    }
+
+    async fn get_feerate(&self) -> anyhow::Result<Option<fedimint_core::Feerate>> {
+        unreachable!("setup was rejected before any backend call")
+    }
+
+    async fn submit_transaction(&self, _transaction: bitcoin::Transaction) -> anyhow::Result<()> {
+        unreachable!("setup was rejected before any backend call")
+    }
+
+    async fn get_sync_progress(&self) -> anyhow::Result<Option<f64>> {
+        unreachable!("setup was rejected before any backend call")
+    }
+
+    async fn get_chain_id(&self) -> anyhow::Result<fedimint_core::ChainId> {
+        unreachable!("setup was rejected before any backend call")
+    }
+}
+
+/// A guardian runs its driven setup over whatever stream its parent hands
+/// it, such as an in-process duplex when the parent runs guardians in its
+/// own process, and returns instead of exiting when setup fails.
+#[tokio::test]
+async fn run_driven_serves_an_in_process_stream() {
+    use fedimint_server_core::bitcoin_rpc::IServerBitcoinRpc as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("data");
+    let (parent, child) = tokio::io::duplex(MAX_FRAME_LEN);
+    let guardian = fedimint_core::runtime::spawn(
+        "driven guardian",
+        crate::run_driven(
+            child,
+            data_dir.clone(),
+            None,
+            None,
+            crate::net::api::ApiSecrets::default(),
+            settings(),
+            Box::new(|_| Box::pin(async { panic!("no database opens before a configuration") })),
+            "0.13.1".to_string(),
+            fedimint_server_core::ServerModuleInitRegistry::new(),
+            fedimint_core::task::TaskGroup::new(),
+            UnreachableBitcoin.into_dyn(),
+            Box::new(|_| axum::Router::new()),
+            1,
+            crate::ConnectionLimits::new(1, 1),
+            "test-hash".to_string(),
+            std::time::Duration::from_secs(60),
+            None,
+            vec![],
+            None,
+        ),
+    );
+
+    let mut client = DrivenDkgClient::connect(parent).await.unwrap();
+    assert_eq!(client.code_version(), "0.13.1");
+    assert_eq!(client.child_state(), &ChildState::NeedsParams);
+    client.run_dkg(parent_params()).await.unwrap();
+    assert!(matches!(
+        client.next_event().await,
+        Some(Ok(DrivenDkgEvent::ParamsRejected { .. }))
+    ));
+    assert!(guardian.await.unwrap().is_err());
+    assert!(!data_dir.join(crate::config::io::DB_FILE).exists());
+}

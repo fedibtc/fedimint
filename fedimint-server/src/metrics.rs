@@ -20,7 +20,6 @@ use fedimint_metrics::{
     register_int_counter_vec_with_registry,
 };
 use futures::StreamExt as _;
-use tokio::sync::OnceCell;
 
 use crate::consensus::api::backup_statistics_static;
 
@@ -289,10 +288,6 @@ pub(crate) static TOTAL_BACKUP_SIZE: LazyLock<IntGauge> = LazyLock::new(|| {
     .unwrap()
 });
 
-/// Lock for spawning exactly one task for updating backup related gauges that
-/// are computed fresh from DB regularly instead of being updated incrementally.
-static BACKUP_COUNTS_UPDATE_TASK: OnceCell<()> = OnceCell::const_new();
-
 pub(crate) static PEER_CONNECT_COUNT: LazyLock<IntCounterVec> = LazyLock::new(|| {
     register_int_counter_vec_with_registry!(
         opts!("peer_connect_total", "Number of times peer (re/)connected",),
@@ -411,7 +406,7 @@ pub(crate) static PEER_TRANSPORT_RTT_SECONDS: LazyLock<GaugeVec> = LazyLock::new
 
 /// Initialize gauges or other metrics that need eager initialization on start,
 /// e.g. because they are triggered infrequently.
-pub(crate) async fn initialize_gauge_metrics(tg: &TaskGroup, db: &Database) {
+pub(crate) async fn initialize_gauge_metrics(db: &Database) {
     STORED_BACKUPS_COUNT.set(
         db.begin_transaction_nc()
             .await
@@ -420,56 +415,58 @@ pub(crate) async fn initialize_gauge_metrics(tg: &TaskGroup, db: &Database) {
             .count()
             .await as i64,
     );
+}
 
-    let db_inner = db.clone();
-    BACKUP_COUNTS_UPDATE_TASK
-        .get_or_init(move || async move {
-            tg.spawn_cancellable("prometheus_backup_stats", async move {
-                loop {
-                    let backup_counts =
-                        backup_statistics_static(&mut db_inner.begin_transaction_nc().await).await;
+/// Refresh the backup gauges, which are computed from the database rather
+/// than updated incrementally, for as long as `tg` runs. Called once per
+/// guardian, when its consensus starts, so a guardian restarted in the same
+/// process refreshes them again.
+pub(crate) fn spawn_backup_statistics(tg: &TaskGroup, db: &Database) {
+    let db = db.clone();
+    tg.spawn_cancellable("prometheus_backup_stats", async move {
+        loop {
+            let backup_counts =
+                backup_statistics_static(&mut db.begin_transaction_nc().await).await;
 
-                    BACKUP_COUNTS.with_label_values(&["1d"]).set(
-                        backup_counts
-                            .refreshed_1d
-                            .try_into()
-                            .expect("u64 to i64 overflow"),
-                    );
-                    BACKUP_COUNTS.with_label_values(&["1w"]).set(
-                        backup_counts
-                            .refreshed_1w
-                            .try_into()
-                            .expect("u64 to i64 overflow"),
-                    );
-                    BACKUP_COUNTS.with_label_values(&["1m"]).set(
-                        backup_counts
-                            .refreshed_1m
-                            .try_into()
-                            .expect("u64 to i64 overflow"),
-                    );
-                    BACKUP_COUNTS.with_label_values(&["3m"]).set(
-                        backup_counts
-                            .refreshed_3m
-                            .try_into()
-                            .expect("u64 to i64 overflow"),
-                    );
-                    BACKUP_COUNTS.with_label_values(&["all_time"]).set(
-                        backup_counts
-                            .num_backups
-                            .try_into()
-                            .expect("u64 to i64 overflow"),
-                    );
+            BACKUP_COUNTS.with_label_values(&["1d"]).set(
+                backup_counts
+                    .refreshed_1d
+                    .try_into()
+                    .expect("u64 to i64 overflow"),
+            );
+            BACKUP_COUNTS.with_label_values(&["1w"]).set(
+                backup_counts
+                    .refreshed_1w
+                    .try_into()
+                    .expect("u64 to i64 overflow"),
+            );
+            BACKUP_COUNTS.with_label_values(&["1m"]).set(
+                backup_counts
+                    .refreshed_1m
+                    .try_into()
+                    .expect("u64 to i64 overflow"),
+            );
+            BACKUP_COUNTS.with_label_values(&["3m"]).set(
+                backup_counts
+                    .refreshed_3m
+                    .try_into()
+                    .expect("u64 to i64 overflow"),
+            );
+            BACKUP_COUNTS.with_label_values(&["all_time"]).set(
+                backup_counts
+                    .num_backups
+                    .try_into()
+                    .expect("u64 to i64 overflow"),
+            );
 
-                    TOTAL_BACKUP_SIZE.set(
-                        backup_counts
-                            .total_size
-                            .try_into()
-                            .expect("u64 to i64 overflow"),
-                    );
+            TOTAL_BACKUP_SIZE.set(
+                backup_counts
+                    .total_size
+                    .try_into()
+                    .expect("u64 to i64 overflow"),
+            );
 
-                    sleep(BACKUP_STATS_REFRESH_INTERVAL).await;
-                }
-            });
-        })
-        .await;
+            sleep(BACKUP_STATS_REFRESH_INTERVAL).await;
+        }
+    });
 }

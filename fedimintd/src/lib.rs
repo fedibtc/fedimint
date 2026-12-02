@@ -48,7 +48,7 @@ use fedimint_server_bitcoin_rpc::bitcoind::BitcoindClient;
 use fedimint_server_bitcoin_rpc::esplora::EsploraClient;
 use fedimint_server_bitcoin_rpc::tracked::ServerBitcoinRpcTracked;
 use fedimint_server_core::ServerModuleInitRegistryExt;
-use fedimint_server_core::bitcoin_rpc::IServerBitcoinRpc;
+use fedimint_server_core::bitcoin_rpc::{DynServerBitcoinRpc, IServerBitcoinRpc};
 use fedimint_unknown_server::UnknownInit;
 use fedimint_wallet_server::WalletInit;
 use fedimintd_envs::{
@@ -549,45 +549,25 @@ async fn run_inner(
     };
 
     let dyn_server_bitcoin_rpc = async {
-        Ok::<_, anyhow::Error>(
-            match (
-                server_opts.bitcoind_url.as_ref(),
-                server_opts.esplora_url.as_ref(),
-            ) {
-                (Some(_), None) => {
-                    let bitcoind_username = server_opts
-                        .bitcoind_username
-                        .clone()
-                        .context("FM_BITCOIND_URL is set but FM_BITCOIND_USERNAME is not")?;
-                    let (bitcoind_url, bitcoind_password) = server_opts
-                        .get_bitcoind_url_and_password()
-                        .await
-                        .context("Failed to get bitcoind url")?;
-                    BitcoindClient::new(bitcoind_username, bitcoind_password, &bitcoind_url)?
-                        .into_dyn()
-                }
-                (None, Some(url)) => EsploraClient::new(url)?.into_dyn(),
-                (Some(_), Some(esplora_url)) => {
-                    let bitcoind_username = server_opts
-                        .bitcoind_username
-                        .clone()
-                        .context("FM_BITCOIND_URL is set but FM_BITCOIND_USERNAME is not")?;
-                    let (bitcoind_url, bitcoind_password) = server_opts
-                        .get_bitcoind_url_and_password()
-                        .await
-                        .context("Failed to get bitcoind url")?;
-                    BitcoindClientWithFallback::new(
-                        bitcoind_username,
-                        bitcoind_password,
-                        &bitcoind_url,
-                        esplora_url,
-                    )
-                    .await?
-                    .into_dyn()
-                }
-                _ => unreachable!("ArgGroup already enforced XOR relation"),
-            },
-        )
+        let bitcoind = match server_opts.bitcoind_url.as_ref() {
+            Some(_) => {
+                let username = server_opts
+                    .bitcoind_username
+                    .clone()
+                    .context("FM_BITCOIND_URL is set but FM_BITCOIND_USERNAME is not")?;
+                let (url, password) = server_opts
+                    .get_bitcoind_url_and_password()
+                    .await
+                    .context("Failed to get bitcoind url")?;
+                Some(BitcoindAuth {
+                    url,
+                    username,
+                    password,
+                })
+            }
+            None => None,
+        };
+        server_bitcoin_rpc(bitcoind, server_opts.esplora_url.as_ref()).await
     }
     .await;
     let dyn_server_bitcoin_rpc = match dyn_server_bitcoin_rpc {
@@ -608,8 +588,6 @@ async fn run_inner(
             return Err(err);
         }
     };
-    let dyn_server_bitcoin_rpc =
-        ServerBitcoinRpcTracked::new(dyn_server_bitcoin_rpc, "server").into_dyn();
 
     root_task_group.install_kill_handler();
 
@@ -647,29 +625,35 @@ async fn run_inner(
             server_opts.iroh_api_max_requests_per_connection,
         );
         let result = if driven_dkg {
-            fedimint_server::run_driven(
-                server_opts.data_dir,
-                auth_ui,
-                auth_api,
-                server_opts.force_api_secrets,
-                settings,
-                Box::new(|data_dir| Box::pin(open_server_database(data_dir))),
-                code_version_str,
-                module_init_registry,
-                task_group,
-                dyn_server_bitcoin_rpc,
-                Box::new(fedimint_server_ui::dashboard::router),
-                server_opts.db_checkpoint_retention,
-                connection_limits,
-                code_version_hash,
-                Duration::from_secs(server_opts.session_timeout_secs),
-                server_opts
-                    .p2p_max_connection_age_secs
-                    .map(Duration::from_secs),
-                server_opts.iroh_p2p_relays,
-                iroh_next_api_settings,
-            )
-            .await
+            match driven_control() {
+                Ok(control) => {
+                    fedimint_server::run_driven(
+                        control,
+                        server_opts.data_dir,
+                        auth_ui,
+                        auth_api,
+                        server_opts.force_api_secrets,
+                        settings,
+                        Box::new(|data_dir| Box::pin(open_server_database(data_dir))),
+                        code_version_str,
+                        module_init_registry,
+                        task_group,
+                        dyn_server_bitcoin_rpc,
+                        Box::new(fedimint_server_ui::dashboard::router),
+                        server_opts.db_checkpoint_retention,
+                        connection_limits,
+                        code_version_hash,
+                        Duration::from_secs(server_opts.session_timeout_secs),
+                        server_opts
+                            .p2p_max_connection_age_secs
+                            .map(Duration::from_secs),
+                        server_opts.iroh_p2p_relays,
+                        iroh_next_api_settings,
+                    )
+                    .await
+                }
+                Err(err) => Err(err),
+            }
         } else {
             fedimint_server::run_with_iroh_p2p_relays_and_next_api(
                 server_opts.data_dir,
@@ -758,6 +742,50 @@ async fn run_inner(
         std::process::exit(SESSION_BOUNDARY_EXIT_CODE);
     }
     std::process::exit(-1);
+}
+
+/// The driven-DKG control channel to the parent process: the socket it
+/// passed as stdin.
+#[cfg(unix)]
+fn driven_control() -> anyhow::Result<tokio::net::UnixStream> {
+    fedimint_server::inherited_control_socket()
+}
+
+/// Driven DKG is unavailable without AF_UNIX socket support.
+#[cfg(not(unix))]
+fn driven_control() -> anyhow::Result<tokio::io::DuplexStream> {
+    anyhow::bail!("Driven DKG requires an AF_UNIX control socket")
+}
+
+/// How a guardian authenticates to its bitcoind.
+pub struct BitcoindAuth {
+    pub url: SafeUrl,
+    pub username: String,
+    pub password: String,
+}
+
+/// The guardian's Bitcoin backend: bitcoind, Esplora, or bitcoind with
+/// Esplora as its fallback. At least one must be given.
+pub async fn server_bitcoin_rpc(
+    bitcoind: Option<BitcoindAuth>,
+    esplora_url: Option<&SafeUrl>,
+) -> anyhow::Result<DynServerBitcoinRpc> {
+    let rpc = match (bitcoind, esplora_url) {
+        (Some(bitcoind), None) => {
+            BitcoindClient::new(bitcoind.username, bitcoind.password, &bitcoind.url)?.into_dyn()
+        }
+        (None, Some(url)) => EsploraClient::new(url)?.into_dyn(),
+        (Some(bitcoind), Some(esplora_url)) => BitcoindClientWithFallback::new(
+            bitcoind.username,
+            bitcoind.password,
+            &bitcoind.url,
+            esplora_url,
+        )
+        .await?
+        .into_dyn(),
+        (None, None) => anyhow::bail!("Neither bitcoind nor Esplora is configured"),
+    };
+    Ok(ServerBitcoinRpcTracked::new(rpc, "server").into_dyn())
 }
 
 async fn open_server_database(data_dir: PathBuf) -> anyhow::Result<Database> {

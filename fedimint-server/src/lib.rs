@@ -62,16 +62,16 @@ use tracing::{error, info, warn};
 
 use crate::config::ConfigGenSettings;
 #[cfg(unix)]
+use crate::config::driven::FM_DKG_CTRL_ENV;
 use crate::config::driven::{
-    ChildMessage, ChildState, FM_DKG_CTRL_ENV, PROTOCOL_VERSION, ParentMessage,
-    ensure_no_config_artifacts, install_staging, prepare_staging, read_frame, validate_run_dkg,
-    write_frame,
+    ChildMessage, ChildState, PROTOCOL_VERSION, ParentMessage, ensure_no_config_artifacts,
+    install_staging, prepare_staging, read_frame, validate_run_dkg, write_frame,
 };
 use crate::config::io::write_server_config;
 use crate::config::setup::{ConfigGenOutcome, SetupApi};
 use crate::db::{ServerInfo, ServerInfoKey};
 use crate::fedimint_core::net::IP2PConnections;
-use crate::metrics::initialize_gauge_metrics;
+use crate::metrics::{initialize_gauge_metrics, spawn_backup_statistics};
 use crate::net::api::announcement::start_api_announcement_service;
 use crate::net::api::pkarr_publish::start_pkarr_publish_service;
 use crate::net::p2p::{P2PMessageOrder, ReconnectP2PConnections, p2p_status_channels};
@@ -385,7 +385,8 @@ async fn run_consensus(
 
     let db = db.with_decoders(decoders);
 
-    initialize_gauge_metrics(&task_group, &db).await;
+    initialize_gauge_metrics(&db).await;
+    spawn_backup_statistics(&task_group, &db);
 
     let connector_builder = ConnectorRegistry::build_from_server_defaults();
     let service_connector_builder = ConnectorRegistry::build_from_server_env();
@@ -447,13 +448,19 @@ async fn run_consensus(
     Ok(stop)
 }
 
-/// Run setup exclusively over the inherited driven-DKG control socket.
+/// Run setup exclusively over a driven-DKG control channel, then consensus.
+///
+/// `control` is the guardian's end of the channel to its parent: the
+/// inherited socket ([`inherited_control_socket`]) when the parent spawned
+/// this guardian as a process, or any in-process stream when the parent runs
+/// guardians in its own process. Returns when consensus stops; nothing here
+/// exits the process or installs process-wide state.
 ///
 /// No setup API, UI, authentication endpoint, or database is opened until a
 /// complete configuration has been atomically installed in `data_dir`.
 #[allow(clippy::too_many_arguments)]
-#[cfg(unix)]
-pub async fn run_driven(
+pub async fn run_driven<S>(
+    mut control: S,
     data_dir: PathBuf,
     auth_ui: Option<ApiAuth>,
     auth_api: Option<ApiAuth>,
@@ -472,9 +479,10 @@ pub async fn run_driven(
     p2p_max_connection_age: Option<Duration>,
     iroh_p2p_relays: Vec<SafeUrl>,
     iroh_next_api_settings: Option<IrohNextApiSettings>,
-) -> anyhow::Result<ConsensusStop> {
-    let mut control = inherited_control_socket()?;
-
+) -> anyhow::Result<ConsensusStop>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     let existing_config = if data_dir.exists() {
         match get_config_if_present_strict(&data_dir) {
             Ok(config) => config,
@@ -731,39 +739,14 @@ pub async fn run_driven(
     .await
 }
 
-/// Driven DKG is unavailable without AF_UNIX socket support.
-#[allow(clippy::too_many_arguments)]
-#[cfg(not(unix))]
-pub async fn run_driven(
-    _data_dir: PathBuf,
-    _auth_ui: Option<ApiAuth>,
-    _auth_api: Option<ApiAuth>,
-    _force_api_secrets: ApiSecrets,
-    _settings: ConfigGenSettings,
-    _open_database: DatabaseOpener,
-    _code_version_str: String,
-    _module_init_registry: ServerModuleInitRegistry,
-    _task_group: TaskGroup,
-    _bitcoin_rpc: DynServerBitcoinRpc,
-    _dashboard_ui_router: DashboardUiRouter,
-    _db_checkpoint_retention: u64,
-    _iroh_api_limits: ConnectionLimits,
-    _code_version_hash: String,
-    _session_timeout: Duration,
-    _p2p_max_connection_age: Option<Duration>,
-    _iroh_p2p_relays: Vec<SafeUrl>,
-    _iroh_next_api_settings: Option<IrohNextApiSettings>,
-) -> anyhow::Result<ConsensusStop> {
-    anyhow::bail!("Driven DKG requires an AF_UNIX control socket")
-}
-
-#[cfg(unix)]
 fn bounded_reason(reason: &str) -> String {
     reason.chars().take(512).collect()
 }
 
+/// The driven-DKG control socket a parent process passed as stdin, for
+/// [`run_driven`].
 #[cfg(unix)]
-fn inherited_control_socket() -> anyhow::Result<tokio::net::UnixStream> {
+pub fn inherited_control_socket() -> anyhow::Result<tokio::net::UnixStream> {
     use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 
     anyhow::ensure!(
@@ -964,7 +947,7 @@ pub async fn run_config_gen_with_iroh_p2p_relays(
 )> {
     info!(target: LOG_CONSENSUS, safe_to_share = true, "Starting config gen");
 
-    initialize_gauge_metrics(task_group, &db).await;
+    initialize_gauge_metrics(&db).await;
 
     let (cgp_sender, mut cgp_receiver) = tokio::sync::mpsc::channel(1);
 
