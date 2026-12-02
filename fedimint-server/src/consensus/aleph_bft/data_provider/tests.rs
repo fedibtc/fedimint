@@ -141,69 +141,44 @@ fn pending() -> (PendingBatches, watch::Receiver<PendingBatchesState>) {
 }
 
 #[test]
-fn our_batches_count_until_ordered_without_waking_anyone() {
+fn our_batches_with_transactions_count_until_ordered_without_waking_anyone() {
     let (batches, mut changes) = pending();
     let us = PeerId::from(0);
 
     // Ordering a batch of ours replayed from the backup must not underflow.
-    batches.ordered(us, 1, true, &batch(&[vote(1, 1)]));
+    batches.ordered(us, 1, true, &batch(&[transaction(1)]));
     assert!(changes.borrow().idle());
 
-    batches.created();
-    batches.created();
+    batches.created(&[vote(1, 1), transaction(2)]);
+    batches.created(&[transaction(3)]);
     assert!(!changes.has_changed().expect("sender alive"));
-    batches.ordered(us, 2, true, &batch(&[vote(1, 1)]));
+    batches.ordered(us, 2, true, &batch(&[vote(1, 1), transaction(2)]));
     assert!(!changes.borrow().idle());
-    batches.ordered(us, 3, true, &batch(&[vote(1, 2)]));
+    batches.ordered(us, 3, true, &batch(&[transaction(3)]));
     assert!(changes.borrow_and_update().idle());
 
-    // What we ordered from ourselves is no record of a peer's items.
-    batches.heard(&unit(1, 4, Some(batch(&[vote(1, 2)]))));
-    assert!(changes.has_changed().expect("sender alive"));
+    // A batch of ours with only votes is no work, and ordering it does not
+    // count down a batch with a transaction.
+    batches.created(&[vote(1, 2)]);
+    assert!(changes.borrow().idle());
+    batches.created(&[transaction(4)]);
+    batches.ordered(us, 4, true, &batch(&[vote(1, 2)]));
     assert!(!changes.borrow().idle());
+    batches.ordered(us, 5, true, &batch(&[transaction(4)]));
+    assert!(changes.borrow().idle());
 }
 
 #[test]
-fn a_peer_repeating_ordered_votes_wakes_no_one_but_a_changed_vote_does() {
-    let (batches, mut changes) = pending();
-    let old = PeerId::from(1);
-    let votes = [vote(1, 100), vote(2, 7)];
+fn a_peers_votes_are_no_work() {
+    let (batches, changes) = pending();
 
-    // A peer's first votes in the session are work until ordered.
-    batches.heard(&unit(1, 4, Some(batch(&votes))));
-    assert!(changes.has_changed().expect("sender alive"));
-    assert!(!changes.borrow_and_update().idle());
-
-    // Another copy of the same unit is the same batch.
-    batches.heard(&unit(1, 4, Some(batch(&votes))));
-    assert!(!changes.has_changed().expect("sender alive"));
-
-    batches.ordered(old, 4, false, &batch(&votes));
-    assert!(changes.borrow().idle());
-
-    // A rebroadcast of the ordered unit is no new work.
-    batches.heard(&unit(1, 4, Some(batch(&votes))));
-    assert!(changes.borrow().idle());
-
-    // The same votes re-proposed in later units, in any order or subset, are
-    // no work either.
-    batches.heard(&unit(1, 5, Some(batch(&votes))));
-    batches.heard(&unit(1, 6, Some(batch(&[vote(2, 7), vote(1, 100)]))));
-    batches.heard(&unit(1, 7, Some(batch(&[vote(2, 7)]))));
+    // Neither a peer's first votes of the session nor its changed votes
+    // speed us up: they ride on the units we create at the idle pace.
+    batches.heard(&unit(1, 4, Some(batch(&[vote(1, 100), vote(2, 7)]))));
+    batches.heard(&unit(1, 5, Some(batch(&[vote(1, 101)]))));
+    batches.heard(&unit(2, 5, Some(batch(&[vote(1, 100)]))));
     assert!(!changes.has_changed().expect("sender alive"));
     assert!(changes.borrow().idle());
-
-    // One changed vote among unchanged ones wakes us.
-    batches.heard(&unit(1, 8, Some(batch(&[vote(1, 101), vote(2, 7)]))));
-    assert!(changes.has_changed().expect("sender alive"));
-    assert!(!changes.borrow_and_update().idle());
-    batches.ordered(old, 8, false, &batch(&[vote(1, 101), vote(2, 7)]));
-    assert!(changes.borrow().idle());
-
-    // The record is per peer: another peer's equal votes are work.
-    batches.heard(&unit(2, 8, Some(batch(&votes))));
-    assert!(changes.has_changed().expect("sender alive"));
-    assert!(!changes.borrow_and_update().idle());
 }
 
 #[test]
@@ -224,35 +199,34 @@ fn transactions_always_wake() {
 }
 
 #[test]
-fn ordering_a_peers_batch_clears_its_pending_repeats() {
+fn ordering_a_peers_batch_clears_only_that_batch() {
     let (batches, mut changes) = pending();
-    let old = PeerId::from(1);
-    let votes = [vote(1, 100)];
+    let peer = PeerId::from(1);
 
-    // A peer without quiescence attaches the same votes to its next units
-    // before the first is ordered.
-    batches.heard(&unit(1, 4, Some(batch(&votes))));
-    batches.heard(&unit(1, 5, Some(batch(&votes))));
+    batches.heard(&unit(1, 4, Some(batch(&[vote(1, 100)]))));
     batches.heard(&unit(1, 6, Some(batch(&[vote(1, 100), transaction(1)]))));
-    batches.heard(&unit(2, 5, Some(batch(&votes))));
+    batches.heard(&unit(2, 5, Some(batch(&[transaction(2)]))));
     assert!(!changes.borrow_and_update().idle());
 
-    // Once the first is ordered, the repeats are no work, but the batch
-    // with a transaction and the other peer's batch still are.
-    batches.ordered(old, 4, false, &batch(&votes));
+    // Only the batches with a transaction await ordering, with just their
+    // transactions as work.
     let state = changes.borrow_and_update();
     assert_eq!(
-        state.peers.keys().copied().collect::<Vec<_>>(),
-        vec![(old, 6), (PeerId::from(2), 5)]
+        state.peers.clone().into_iter().collect::<Vec<_>>(),
+        vec![
+            ((peer, 6), vec![transaction(1)]),
+            ((PeerId::from(2), 5), vec![transaction(2)])
+        ]
     );
     drop(state);
 
-    batches.ordered(old, 6, false, &batch(&[vote(1, 100), transaction(1)]));
-    batches.ordered(PeerId::from(2), 5, false, &batch(&votes));
+    batches.ordered(peer, 6, false, &batch(&[vote(1, 100), transaction(1)]));
+    assert!(!changes.borrow().idle());
+    batches.ordered(PeerId::from(2), 5, false, &batch(&[transaction(2)]));
     assert!(changes.borrow().idle());
 
-    // An ordered repeat that we stopped waiting for is harmless.
-    batches.ordered(old, 5, false, &batch(&votes));
+    // A rebroadcast of an ordered unit is no new work.
+    batches.heard(&unit(2, 5, Some(batch(&[transaction(2)]))));
     assert!(changes.borrow().idle());
 }
 
@@ -263,20 +237,20 @@ fn units_past_the_last_round_of_the_session_are_no_work() {
     // The session outcome takes no items from these rounds, and a peer
     // could name any of them to make us hold its batches.
     for round in [ROUNDS, ROUNDS + 1, Round::MAX] {
-        batches.heard(&unit(1, round, Some(batch(&[vote(1, 1)]))));
+        batches.heard(&unit(1, round, Some(batch(&[transaction(1)]))));
     }
     assert!(!changes.has_changed().expect("sender alive"));
     assert!(changes.borrow().idle());
 
     // The last round that is ordered still counts.
-    batches.heard(&unit(1, ROUNDS - 1, Some(batch(&[vote(1, 1)]))));
+    batches.heard(&unit(1, ROUNDS - 1, Some(batch(&[transaction(1)]))));
     assert!(changes.has_changed().expect("sender alive"));
     assert!(!changes.borrow_and_update().idle());
 }
 
 #[test]
 fn units_without_work_of_this_session_are_ignored() {
-    let (batches, mut changes) = pending();
+    let (batches, changes) = pending();
 
     // A guardian without quiescence creates a unit every round. Those
     // units, however far ahead of ours, must not speed us up.
@@ -289,26 +263,22 @@ fn units_without_work_of_this_session_are_ignored() {
         session: SESSION,
         creator: aleph_bft::NodeIndex(usize::MAX),
         round: 6,
-        data: Some(batch(&[vote(1, 1)])),
+        data: Some(batch(&[transaction(1)])),
     });
 
     // Peers rebroadcast the last units of the session they just finished.
     for session in [SESSION - 1, SESSION + 1] {
         batches.heard(&CarriedUnit {
             session,
-            ..unit(1, 3610, Some(batch(&[vote(1, 1)])))
+            ..unit(1, 3610, Some(batch(&[transaction(1)])))
         });
     }
     assert!(!changes.has_changed().expect("sender alive"));
     assert!(changes.borrow().idle());
 
-    // A batch that does not decode wakes us once, and not again once
-    // ordered.
-    let garbage = UnitData::Batch(vec![0xff; 3]);
-    batches.heard(&unit(3, 7, Some(garbage.clone())));
-    assert!(!changes.borrow_and_update().idle());
-    batches.ordered(PeerId::from(3), 7, false, &garbage);
-    batches.heard(&unit(3, 8, Some(garbage)));
+    // A batch that does not decode carries no transaction.
+    batches.heard(&unit(3, 7, Some(UnitData::Batch(vec![0xff; 3]))));
+    assert!(!changes.has_changed().expect("sender alive"));
     assert!(changes.borrow().idle());
 }
 
@@ -357,17 +327,16 @@ async fn quiescence_slows_down_only_without_work_and_only_while_switched_on() {
     let batches = h.batches.clone();
     let data = h
         .woken_by(move || {
-            batches.heard(&unit(1, 3, Some(batch(&[vote(1, 1)]))));
+            batches.heard(&unit(1, 3, Some(batch(&[transaction(2)]))));
         })
         .await;
     assert_eq!(data, None);
     assert_eq!(h.returns().await, None);
     h.batches
-        .ordered(PeerId::from(1), 3, false, &batch(&[vote(1, 1)]));
+        .ordered(PeerId::from(1), 3, false, &batch(&[transaction(2)]));
     assert!(h.waits().await);
 
-    // Its repeat in the peer's next units, and peer units without data, do
-    // not.
+    // A peer's votes, and peer units without data, do not.
     h.batches.heard(&unit(1, 4, Some(batch(&[vote(1, 1)]))));
     h.batches.heard(&unit(2, 100, None));
     assert!(h.waits().await);

@@ -34,32 +34,24 @@ impl UnitData {
 }
 
 /// What keeps a quiescent [`DataProvider`] creating units at the normal pace in
-/// this session: the batches that, as far as we know, await ordering and carry
-/// work.
+/// this session: the batches with transactions that, as far as we know, await
+/// ordering.
 ///
-/// - Our own batches, from their creation until they are ordered.
-/// - A peer's batch that carries a transaction, or an item that we have not
-///   ordered from this peer yet in this session. A batch which only one
-///   guardian has then gets ordered right away rather than at the idle pace.
+/// - Our own batches with a transaction, from their creation until they are
+///   ordered.
+/// - A peer's batch with a transaction, from when we hear it until it is
+///   ordered.
 ///
-/// A peer's batch of items that we already ordered from it does not speed us
-/// up.
-/// A guardian without the vote dedup of
-/// [`fedimint_server_core::quiescence`] re-proposes its unchanged votes on
-/// every poll, so nearly every unit it creates carries such a batch, and
-/// speeding up for it would keep a federation at full speed while any of its
-/// guardians runs an older build. Its votes that change still speed us up. Nor
-/// does a peer unit without data, as such a guardian creates one every round.
-///
-/// The record of ordered items lives as long as the session. Bounding it by
-/// the session bounds it by what the session outcome holds anyway, and the
-/// only cost is that an older guardian's unchanged votes speed us up once at
-/// the start of every session.
+/// Other items are modules' periodic consensus proposals, such as votes, which
+/// tolerate being ordered at the idle pace. Were they work, a federation of
+/// ten guardians whose votes keep changing, such as price and feerate votes,
+/// would hardly ever be idle. Nor is a peer unit without data, as a guardian
+/// without quiescence creates one every round.
 ///
 /// The [`DataProvider`] counts our batches as it creates them, the
 /// [`super::network::Network`] records our peers' units of this session as
 /// they arrive, and the [`super::finalization_handler::FinalizationHandler`]
-/// clears batches and records their items as they are ordered.
+/// clears batches as they are ordered.
 #[derive(Clone)]
 pub struct PendingBatches {
     /// Peers keep rebroadcasting the last units of the session they just
@@ -85,11 +77,18 @@ pub struct PendingBatchesState {
     /// next one and sends units again in responses, so we remember which units
     /// were ordered in order to not take such a copy for new work.
     ordered: BTreeSet<(PeerId, Round)>,
-    /// The items other than transactions of each peer's batches ordered in
-    /// this session. Only membership is read, never the iteration order, and
-    /// `ConsensusItem` is not `Ord`.
-    #[allow(clippy::disallowed_types)]
-    ordered_items: BTreeMap<PeerId, std::collections::HashSet<ConsensusItem>>,
+}
+
+/// Whether an item needs the federation to order it at the normal pace.
+///
+/// Only transactions do. Every other item is a module's consensus proposal,
+/// such as a block count, feerate, time or price vote or pegout signatures,
+/// which modules re-propose on every poll and which tolerate being ordered at
+/// the idle pace. They still ride on the next unit we create, so a federation
+/// that only votes stays quiescent instead of running at full speed whenever
+/// any guardian's vote changes.
+fn is_work(item: &ConsensusItem) -> bool {
+    matches!(item, ConsensusItem::Transaction(..))
 }
 
 impl PendingBatchesState {
@@ -98,18 +97,9 @@ impl PendingBatchesState {
         self.ours == 0 && self.peers.is_empty()
     }
 
-    /// The items of a peer's batch that are work: its transactions, and the
-    /// items we have not ordered from this peer yet.
-    fn work(&self, creator: PeerId, items: Vec<ConsensusItem>) -> Vec<ConsensusItem> {
-        let ordered = self.ordered_items.get(&creator);
-
-        items
-            .into_iter()
-            .filter(|item| {
-                matches!(item, ConsensusItem::Transaction(..))
-                    || ordered.is_none_or(|ordered| !ordered.contains(item))
-            })
-            .collect()
+    /// The items of a peer's batch that are work: its transactions.
+    fn work(items: Vec<ConsensusItem>) -> Vec<ConsensusItem> {
+        items.into_iter().filter(is_work).collect()
     }
 }
 
@@ -123,7 +113,11 @@ impl PendingBatches {
         }
     }
 
-    pub(super) fn created(&self) {
+    pub(super) fn created(&self, items: &[ConsensusItem]) {
+        if !items.iter().any(is_work) {
+            return;
+        }
+
         self.state.send_if_modified(|state| {
             state.ours += 1;
             // only a peer's batch needs to end a waiting data provider's wait
@@ -132,15 +126,9 @@ impl PendingBatches {
     }
 
     /// The items of a batch. A batch that does not decode is ordered and then
-    /// discarded by every guardian, so we treat it as a single unknown item:
-    /// it wakes us once, but its rebroadcasts do not.
+    /// discarded by every guardian, so it carries no work.
     fn items(&self, bytes: &[u8]) -> Vec<ConsensusItem> {
-        Vec::<ConsensusItem>::consensus_decode_whole(bytes, &self.decoders).unwrap_or_else(|_| {
-            vec![ConsensusItem::Default {
-                variant: u64::MAX,
-                bytes: bytes.to_vec(),
-            }]
-        })
+        Vec::<ConsensusItem>::consensus_decode_whole(bytes, &self.decoders).unwrap_or_default()
     }
 
     /// Record the batch of a unit of this session received from a peer, if it
@@ -177,7 +165,7 @@ impl PendingBatches {
                 return false;
             }
 
-            let work = state.work(creator, items);
+            let work = PendingBatchesState::work(items);
 
             if work.is_empty() {
                 return false;
@@ -194,42 +182,18 @@ impl PendingBatches {
             return;
         };
 
-        let items = (!ours).then(|| self.items(bytes));
+        let counted = ours && self.items(bytes).iter().any(is_work);
 
         self.state.send_if_modified(|state| {
             // Aleph BFT replays every unit of the current session from our backup on
             // a restart, thereby ordering batches we have not created in this
             // process. Hence we saturate at zero instead of underflowing.
-            if ours {
+            if counted {
                 state.ours = state.ours.saturating_sub(1);
             }
 
             state.peers.remove(&(creator, round));
             state.ordered.insert((creator, round));
-
-            if let Some(items) = items {
-                state.ordered_items.entry(creator).or_default().extend(
-                    items
-                        .into_iter()
-                        .filter(|item| !matches!(item, ConsensusItem::Transaction(..))),
-                );
-
-                // A peer's later batches that repeat what is now ordered are no
-                // work any more.
-                let ordered = &state.ordered_items[&creator];
-
-                state.peers.retain(|(peer, _), work| {
-                    if *peer != creator {
-                        return true;
-                    }
-
-                    work.retain(|item| {
-                        matches!(item, ConsensusItem::Transaction(..)) || !ordered.contains(item)
-                    });
-
-                    !work.is_empty()
-                });
-            }
 
             // ordering never gives a waiting data provider work
             false
@@ -370,7 +334,7 @@ impl aleph_bft::DataProvider<UnitData> for DataProvider {
 
                 assert!(bytes.len() <= ALEPH_BFT_UNIT_BYTE_LIMIT);
 
-                self.pending_batches.created();
+                self.pending_batches.created(&items);
 
                 return self.unit(Some(UnitData::Batch(bytes)));
             }
