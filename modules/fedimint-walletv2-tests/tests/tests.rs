@@ -476,6 +476,70 @@ async fn a_failed_mempool_fetch_keeps_the_deposits_already_seen() -> anyhow::Res
     Ok(())
 }
 
+/// Listing the mempool costs a guardian about 66 bytes per transaction in it on
+/// every bitcoin monitor update, hundreds of megabytes an hour on mainnet for a
+/// guardian whose bitcoind is remote. So guardians only scan their mempool
+/// while clients ask for pending receives, and the first request after a quiet
+/// period still gets the mempool view, by waiting for the scan it starts.
+#[tokio::test(flavor = "multi_thread")]
+async fn guardians_scan_the_mempool_only_while_clients_ask() -> anyhow::Result<()> {
+    if Fixtures::is_real_test() {
+        warn!(
+            target: LOG_TEST,
+            "Skipping test as only the mock bitcoin backend counts mempool listings"
+        );
+
+        return Ok(());
+    }
+
+    let fixtures = fixtures();
+    let fed = fixtures.new_fed_not_degraded().await;
+    let client = fed.new_client().await;
+    let bitcoin = fixtures.bitcoin();
+
+    initialize_consensus(&client, &bitcoin).await?;
+
+    let module = client.get_first_module::<WalletClientModule>()?;
+    let address = module.receive().await;
+
+    info!("Mine blocks so that every guardian scans for pending receives...");
+
+    // A new chain tip is what makes a guardian scan. Waiting for consensus
+    // to move past it ensures every guardian has seen the new blocks.
+    let listings_before = bitcoin.mempool_listings();
+    let block_count = module.block_count().await?;
+
+    bitcoin.mine_blocks(BLOCK_COUNT_VOTE_DELAY + 1).await;
+
+    await_consensus_block_count(&client, block_count + 1).await?;
+
+    assert_eq!(
+        bitcoin.mempool_listings(),
+        listings_before,
+        "No client asked, so no guardian may list its mempool"
+    );
+
+    let deposit = bitcoin
+        .send_without_mining(&address, Amount::from_int_btc(1))
+        .await;
+
+    info!("Ask for the deposit after the quiet period...");
+
+    let progress = module.address_receive_progress(&address).await?;
+
+    assert_eq!(progress.mempool_visibility, MempoolVisibility::Complete);
+    assert!(
+        progress
+            .deposits
+            .iter()
+            .any(|(outpoint, _)| outpoint.txid == deposit.compute_txid()),
+        "The first request after a quiet period must already see the deposit"
+    );
+    assert!(bitcoin.mempool_listings() > listings_before);
+
+    Ok(())
+}
+
 /// Polls receive progress until the federation reports `expected` mempool
 /// visibility for `address`.
 async fn await_mempool_visibility(

@@ -16,6 +16,7 @@ mod metrics;
 mod pending;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail, ensure};
 use bitcoin::absolute::LockTime;
@@ -45,7 +46,7 @@ use fedimint_core::db::{
 };
 use fedimint_core::encoding::{Decodable, Encodable};
 use fedimint_core::envs::{
-    FM_ENABLE_MODULE_WALLETV2_ENV, is_env_var_set_opt, is_running_in_test_env,
+    FM_ENABLE_MODULE_WALLETV2_ENV, is_env_var_set, is_env_var_set_opt, is_running_in_test_env,
 };
 use fedimint_core::module::audit::Audit;
 use fedimint_core::module::{
@@ -81,9 +82,9 @@ use fedimint_walletv2_common::endpoint_constants::{
 /// that the client can render peg-in confirmation progress against them.
 pub use fedimint_walletv2_common::{BLOCK_COUNT_VOTE_DELAY, CONFIRMATION_FINALITY_DELAY};
 use fedimint_walletv2_common::{
-    FederationWallet, MODULE_CONSENSUS_VERSION, PendingOutputs, TxInfo, WalletInputError,
-    WalletOutputError, WalletVolume, WalletVolumeStats, descriptor, is_potential_receive,
-    tweak_public_key,
+    FederationWallet, MODULE_CONSENSUS_VERSION, MempoolVisibility, PendingOutputs, TxInfo,
+    WalletInputError, WalletOutputError, WalletVolume, WalletVolumeStats, descriptor,
+    is_potential_receive, tweak_public_key,
 };
 use futures::StreamExt;
 use miniscript::descriptor::Wsh;
@@ -1001,7 +1002,7 @@ impl ServerModule for Wallet {
                     // Deliberately reads local, non-consensus state rather than
                     // the database. Clients must not request this via threshold
                     // consensus; see the client side api for details.
-                    Ok(module.pending_outputs.borrow().clone())
+                    Ok(module.pending_outputs_on_demand().await)
                 }
             },
         ]
@@ -1012,6 +1013,10 @@ impl ServerModule for Wallet {
             .expect("walletv2 declares one API version per major version")
     }
 }
+
+/// How long a request for pending outputs after a quiet period waits for a
+/// mempool scan; see [`Wallet::pending_outputs_on_demand`].
+const PENDING_OUTPUTS_DEMAND_WAIT: Duration = Duration::from_secs(10);
 
 #[derive(Debug)]
 pub struct Wallet {
@@ -1030,6 +1035,9 @@ pub struct Wallet {
     /// database, and it is cheap to rebuild from a handful of blocks on
     /// restart.
     pending_outputs: watch::Receiver<PendingOutputs>,
+    /// When a client last asked for [`Self::pending_outputs`]; the scanner
+    /// only scans the mempool while clients ask.
+    pending_demand: watch::Sender<Option<Instant>>,
 }
 
 impl Wallet {
@@ -1043,11 +1051,13 @@ impl Wallet {
         Self::spawn_broadcast_unconfirmed_txs_task(btc_rpc.clone(), db.clone(), task_group);
 
         let (pending_sender, pending_outputs) = watch::channel(PendingOutputs::default());
+        let (pending_demand, demand) = watch::channel(None);
 
         pending::spawn_pending_receive_scanner(
             btc_rpc.clone(),
             cfg.consensus.bitcoin_pks.consensus_hash(),
             pending_sender,
+            demand,
             task_group,
         );
 
@@ -1057,7 +1067,30 @@ impl Wallet {
             btc_rpc,
             db: db.clone(),
             pending_outputs,
+            pending_demand,
         }
+    }
+
+    /// The pending outputs, recording that a client asked for them. The
+    /// scanner only scans the mempool while clients ask, so after a quiet
+    /// period we wait for its next pass to include the mempool, for at most
+    /// [`PENDING_OUTPUTS_DEMAND_WAIT`].
+    async fn pending_outputs_on_demand(&self) -> PendingOutputs {
+        let previous = self.pending_demand.send_replace(Some(Instant::now()));
+        let quiet = previous.is_none_or(|asked| asked.elapsed() >= pending::MEMPOOL_DEMAND_WINDOW);
+
+        if quiet && !is_env_var_set(FM_WALLETV2_DISABLE_MEMPOOL_SCAN_ENV) {
+            let mut outputs = self.pending_outputs.clone();
+            let _ = fedimint_core::runtime::timeout(
+                PENDING_OUTPUTS_DEMAND_WAIT,
+                outputs.wait_for(|pending| {
+                    pending.mempool_visibility != MempoolVisibility::Unavailable
+                }),
+            )
+            .await;
+        }
+
+        self.pending_outputs.borrow().clone()
     }
 
     fn spawn_broadcast_unconfirmed_txs_task(
