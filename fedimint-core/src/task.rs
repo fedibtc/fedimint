@@ -44,6 +44,15 @@ impl TaskGroup {
         Self::default()
     }
 
+    /// A task group whose tasks, and those of its subgroups, run in spans
+    /// parented to `span` unless spawned with their own, so their events
+    /// carry its fields (e.g. which guardian of several in one process).
+    pub fn new_in_span(span: Span) -> Self {
+        Self {
+            inner: Arc::new(TaskGroupInner::in_span(span)),
+        }
+    }
+
     pub fn make_handle(&self) -> TaskHandle {
         TaskHandle {
             inner: self.inner.clone(),
@@ -63,7 +72,10 @@ impl TaskGroup {
     /// [`Self::join_all`]. If it won't, the parent subgroup **will not**
     /// detect any panics in the tasks spawned by the subgroup.
     pub fn make_subgroup(&self) -> Self {
-        let new_tg = Self::new();
+        let new_tg = match &self.inner.span {
+            Some(span) => Self::new_in_span(span.clone()),
+            None => Self::new(),
+        };
         self.inner.add_subgroup(new_tg.clone());
         new_tg
     }
@@ -187,6 +199,7 @@ impl TaskGroup {
         R: MaybeSend + 'static,
     {
         let name = name.into();
+        let parent_span = parent_span.or_else(|| self.inner.span.clone());
         let mut guard = TaskPanicGuard {
             name: name.clone(),
             inner: self.inner.clone(),

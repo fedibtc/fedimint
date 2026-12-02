@@ -3358,6 +3358,7 @@ dependencies = [
  "tokio-rustls",
  "tokio-test",
  "tracing",
+ "tracing-subscriber",
  "url",
  "wasm-bindgen-futures",
  "z32",

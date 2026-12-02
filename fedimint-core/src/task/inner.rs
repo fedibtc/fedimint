@@ -23,6 +23,8 @@ pub struct TaskGroupInner {
     // using blocking Mutex to avoid `async` in `shutdown` and `add_subgroup`
     // it's OK as we don't ever need to yield
     subgroups: std::sync::Mutex<Vec<TaskGroup>>,
+    /// Parent of the spawn span of every task spawned without its own.
+    pub(crate) span: Option<tracing::Span>,
 }
 
 impl Default for TaskGroupInner {
@@ -33,11 +35,19 @@ impl Default for TaskGroupInner {
             on_shutdown_rx,
             active_tasks_join_handles: std::sync::Mutex::new(SlotMap::default()),
             subgroups: std::sync::Mutex::new(vec![]),
+            span: None,
         }
     }
 }
 
 impl TaskGroupInner {
+    pub(crate) fn in_span(span: tracing::Span) -> Self {
+        Self {
+            span: Some(span),
+            ..Self::default()
+        }
+    }
+
     pub fn shutdown(&self) {
         // Note: set the flag before starting to call shutdown handlers
         // to avoid confusion.

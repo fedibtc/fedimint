@@ -975,7 +975,7 @@ pub async fn run_config_gen_with_iroh_p2p_relays(
     )
     .await;
 
-    let ui_task_group = TaskGroup::new();
+    let ui_task_group = TaskGroup::new_in_span(tracing::Span::current());
 
     let ui_service = setup_ui_handler(setup_api.clone().into_dyn()).into_make_service();
 
