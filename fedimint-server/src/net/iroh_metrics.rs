@@ -82,14 +82,22 @@ struct IrohEndpointBytes {
     endpoints: Mutex<Vec<(IrohEndpointRole, Counters)>>,
 }
 
-const NAME: &str = "iroh_endpoint_bytes_total";
-const HELP: &str = "UDP payload bytes of the guardian's Iroh endpoint, by path and direction";
-const LABELS: &[&str] = &["endpoint", "path", "direction"];
+/// A fresh, unregistered vector of the exported family.
+fn counter_vec() -> IntCounterVec {
+    IntCounterVec::new(
+        opts!(
+            "iroh_endpoint_bytes_total",
+            "UDP payload bytes of the guardian's Iroh endpoint, by path and direction",
+        ),
+        &["endpoint", "path", "direction"],
+    )
+    .expect("valid metric")
+}
 
 impl IrohEndpointBytes {
     fn new() -> Self {
         Self {
-            template: IntCounterVec::new(opts!(NAME, HELP), LABELS).expect("valid metric"),
+            template: counter_vec(),
             endpoints: Mutex::new(Vec::new()),
         }
     }
@@ -101,7 +109,7 @@ impl Collector for IrohEndpointBytes {
     }
 
     fn collect(&self) -> Vec<MetricFamily> {
-        let snapshot = IntCounterVec::new(opts!(NAME, HELP), LABELS).expect("valid metric");
+        let snapshot = counter_vec();
         let endpoints = self.endpoints.lock().expect("lock poisoned");
         for (role, counters) in endpoints.iter() {
             for (path, direction, bytes) in counters.read() {
