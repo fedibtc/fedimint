@@ -156,3 +156,52 @@ fn endpoints_that_merely_contain_await_are_not_misclassified() {
         IROH_REQUEST_TIMEOUT_DEFAULT,
     );
 }
+
+/// Both client endpoints refuse an incoming connection attempt instead of
+/// queueing it unaccepted, where it and its peer's retransmitted Initials
+/// would stay buffered for the life of the endpoint.
+#[tokio::test(flavor = "multi_thread")]
+async fn client_endpoints_refuse_incoming_connections() {
+    use std::net::{Ipv4Addr, SocketAddr};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    // Long enough for a refusal to arrive over loopback, well short of the
+    // handshake timeout an unanswered attempt would wait for.
+    const REFUSAL: Duration = Duration::from_secs(5);
+
+    let (path_change, _) = tokio::sync::watch::channel(0);
+    let connector = IrohConnector::new_no_overrides(None, false, Arc::new(path_change))
+        .await
+        .expect("connector binds");
+    let loopback = |addr: SocketAddr| SocketAddr::from((Ipv4Addr::LOCALHOST, addr.port()));
+
+    let dialer = iroh_next::Endpoint::builder(iroh_next::endpoint::presets::Minimal)
+        .relay_mode(iroh_next::RelayMode::Disabled)
+        .bind()
+        .await
+        .expect("dialer binds");
+    let target = connector.next.bound_sockets().into_iter().fold(
+        iroh_next::EndpointAddr::new(connector.next.id()),
+        |target, addr| target.with_ip_addr(loopback(addr)),
+    );
+    let next = tokio::time::timeout(REFUSAL, dialer.connect(target, b"test")).await;
+    assert!(
+        matches!(next, Ok(Err(_))),
+        "next endpoint did not refuse: {next:?}"
+    );
+
+    let dialer = iroh::Endpoint::builder()
+        .relay_mode(iroh::RelayMode::Disabled)
+        .bind()
+        .await
+        .expect("dialer binds");
+    let (v4, _) = connector.stable.bound_sockets();
+    let target =
+        iroh::NodeAddr::new(connector.stable.node_id()).with_direct_addresses([loopback(v4)]);
+    let stable = tokio::time::timeout(REFUSAL, dialer.connect(target, b"test")).await;
+    assert!(
+        matches!(stable, Ok(Err(_))),
+        "stable endpoint did not refuse: {stable:?}"
+    );
+}

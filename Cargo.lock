@@ -3280,6 +3280,7 @@ dependencies = [
  "jsonrpsee-types",
  "jsonrpsee-wasm-client",
  "jsonrpsee-ws-client",
+ "n0-future 0.1.3",
  "reqwest 0.12.28",
  "rustls-pki-types",
  "serde_json",
