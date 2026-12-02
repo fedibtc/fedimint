@@ -11,6 +11,7 @@ pub mod dashboard_ui;
 mod init;
 pub mod migration;
 pub mod quiescence;
+pub mod round_delay;
 pub mod setup_ui;
 pub mod volume;
 pub mod walletv2_vote_delay;

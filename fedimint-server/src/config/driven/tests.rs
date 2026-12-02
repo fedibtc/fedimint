@@ -255,6 +255,21 @@ fn frames_switch_the_walletv2_vote_delay() {
     assert!(!is_legacy());
 }
 
+#[test]
+fn frames_switch_the_round_delay() {
+    use fedimint_server_core::round_delay::round_delay;
+
+    Features {
+        aleph_round_delay_ms: Some(500),
+        ..Features::default()
+    }
+    .apply();
+    assert_eq!(round_delay(), Some(std::time::Duration::from_millis(500)));
+
+    Features::default().apply();
+    assert_eq!(round_delay(), None);
+}
+
 #[tokio::test]
 async fn frames_switch_p2p_sequential_frame_reads() {
     use crate::net::p2p::{SEQUENTIAL_FRAME_READS_SWITCH, set_sequential_frame_reads};

@@ -166,6 +166,11 @@ pub struct Features {
     /// ([`crate::net::p2p::set_sequential_frame_reads`]). Open connections
     /// switch before the next frame they accept.
     pub p2p_sequential_frame_reads: bool,
+    /// Create AlephBFT units at most every this many milliseconds instead of
+    /// the local config's `broadcast_round_delay_ms`
+    /// ([`fedimint_server_core::round_delay`]); missing means the local config
+    /// applies.
+    pub aleph_round_delay_ms: Option<u64>,
 }
 
 impl Features {
@@ -214,6 +219,16 @@ impl Features {
                 safe_to_share = true,
                 legacy = self.walletv2_legacy_vote_delay,
                 "Walletv2 vote delay switched"
+            );
+        }
+        let round_delay = self.aleph_round_delay_ms.map(Duration::from_millis);
+        let previous = fedimint_server_core::round_delay::set_round_delay(round_delay);
+        if previous != round_delay {
+            tracing::info!(
+                target: fedimint_logging::LOG_CONSENSUS,
+                safe_to_share = true,
+                round_delay_ms = self.aleph_round_delay_ms,
+                "Aleph round delay switched"
             );
         }
         let previous = crate::net::p2p::set_sequential_frame_reads(self.p2p_sequential_frame_reads);

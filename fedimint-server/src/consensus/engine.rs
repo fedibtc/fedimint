@@ -366,6 +366,10 @@ impl ConsensusEngine {
                 1.0
             };
 
+            // Fedi: the process driving us may override our local round delay.
+            let round_delay = fedimint_server_core::round_delay::round_delay()
+                .map_or(round_delay, |delay| delay.as_secs_f64() * 1000.0);
+
             let delay = if round_index == 0 {
                 0.0
             } else {
