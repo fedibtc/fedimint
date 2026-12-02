@@ -130,6 +130,7 @@ use futures::stream::{FuturesUnordered, StreamExt};
 use iroh::discovery::pkarr::PkarrResolver;
 use iroh::endpoint::Connection;
 use iroh::{Endpoint, NodeAddr, NodeId, PublicKey};
+use n0_future::task::AbortOnDropHandle;
 use reqwest::{Method, StatusCode};
 use serde_json::Value;
 use tokio::sync::watch;
@@ -166,6 +167,10 @@ pub(crate) struct IrohConnector {
     /// because that is what callers derive from a peer url, and are replaced
     /// on redial, so the map stays bounded by the number of distinct peers.
     next_connections: Arc<Mutex<BTreeMap<NodeId, iroh_next::endpoint::Connection>>>,
+
+    /// Tasks refusing incoming connection attempts on both endpoints, aborted
+    /// with the last clone of this connector so they release the endpoints.
+    _refuse_incoming: Arc<[AbortOnDropHandle<()>; 2]>,
 }
 
 impl fmt::Debug for IrohConnector {
@@ -325,13 +330,41 @@ impl IrohConnector {
 
         let (endpoint_stable, endpoint_next) = tokio::try_join!(endpoint_stable, endpoint_next)?;
 
+        let refuse_incoming = Arc::new([
+            Self::refuse_incoming_stable(endpoint_stable.clone()),
+            Self::refuse_incoming_next(endpoint_next.clone()),
+        ]);
+
         Ok(Self {
             stable: endpoint_stable,
             next: endpoint_next,
             connection_overrides: BTreeMap::new(),
             path_change,
             next_connections: Arc::new(Mutex::new(BTreeMap::new())),
+            _refuse_incoming: refuse_incoming,
         })
+    }
+
+    // Both endpoints only dial, but iroh gives every endpoint a server config,
+    // so it queues each incoming connection attempt until the application
+    // accepts it. Nothing here ever would: each queued attempt, and every
+    // Initial its peer retransmits, would stay buffered for the life of the
+    // endpoint (up to 100 MiB). Refuse them as they arrive instead.
+
+    fn refuse_incoming_stable(endpoint: Endpoint) -> AbortOnDropHandle<()> {
+        AbortOnDropHandle::new(spawn("iroh refuse incoming (stable)", async move {
+            while let Some(incoming) = endpoint.accept().await {
+                incoming.refuse();
+            }
+        }))
+    }
+
+    fn refuse_incoming_next(endpoint: iroh_next::Endpoint) -> AbortOnDropHandle<()> {
+        AbortOnDropHandle::new(spawn("iroh refuse incoming (next)", async move {
+            while let Some(incoming) = endpoint.accept().await {
+                incoming.refuse();
+            }
+        }))
     }
 
     pub(crate) fn with_connection_override(mut self, node: NodeId, addr: NodeAddr) -> Self {

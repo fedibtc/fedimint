@@ -36,6 +36,7 @@ iroh = { workspace = true, default-features = false }
 iroh-next = { workspace = true, default-features = false }
 jsonrpsee-core = { workspace = true }
 jsonrpsee-types = { workspace = true }
+n0-future = { workspace = true }
 reqwest = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
