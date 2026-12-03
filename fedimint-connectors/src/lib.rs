@@ -1,6 +1,8 @@
 pub mod error;
 pub mod http;
 pub mod iroh;
+#[cfg(not(target_family = "wasm"))]
+pub mod iroh_metrics;
 pub mod metrics;
 #[cfg(all(feature = "tor", not(target_family = "wasm")))]
 pub mod tor;

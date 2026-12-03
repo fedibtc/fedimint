@@ -7,8 +7,10 @@
 use std::borrow::Cow;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Context as _;
+use fedimint_connectors::iroh_metrics::{IrohEndpointMetrics, IrohEndpointRole};
 use fedimint_core::envs::{
     FM_IROH_DHT_ENABLE_ENV, FM_IROH_N0_DISCOVERY_ENABLE_ENV, FM_IROH_PKARR_PUBLISHER_ENABLE_ENV,
     FM_IROH_PKARR_RESOLVER_ENABLE_ENV, FM_IROH_RELAYS_ENABLE_ENV, is_env_var_set,
@@ -19,7 +21,7 @@ use fedimint_core::util::SafeUrl;
 use fedimint_logging::LOG_NET_IROH;
 use iroh_next::address_lookup::{AddrFilter, DnsAddressLookup, PkarrPublisher, PkarrResolver};
 use iroh_next::endpoint::presets::Empty;
-use iroh_next::endpoint::{Builder, QuicTransportConfig};
+use iroh_next::endpoint::{AckFrequencyConfig, Builder, QuicTransportConfig, VarInt};
 use iroh_next::{Endpoint, RelayMode, RelayUrl, SecretKey, TransportAddr};
 use tracing::{debug, info, warn};
 
@@ -73,6 +75,9 @@ pub(super) async fn build_iroh_endpoint(
 
     builder = add_n0_discovery(builder);
 
+    let metrics = IrohEndpointMetrics::process_wide();
+    builder = builder.dns_resolver(metrics.dns_resolver(IrohEndpointRole::P2p));
+
     let transport_config = QuicTransportConfig::builder()
         .max_idle_timeout(Some(
             iroh_idle_timeout()
@@ -80,6 +85,7 @@ pub(super) async fn build_iroh_endpoint(
                 .expect("idle timeout fits in IdleTimeout"),
         ))
         .keep_alive_interval(iroh_keep_alive_interval())
+        .ack_frequency_config(Some(p2p_ack_frequency()))
         .build();
 
     let endpoint = Box::pin(
@@ -105,9 +111,39 @@ pub(super) async fn build_iroh_endpoint(
         endpoint_id_pkarr = %z32::encode(endpoint.id().as_bytes()),
         "Iroh P2P server endpoint"
     );
+    metrics.add_v1(IrohEndpointRole::P2p, &endpoint);
 
     Ok(endpoint)
 }
+
+/// Ask P2P peers to acknowledge every [`P2P_ACK_ELICITING_THRESHOLD`]th
+/// packet, or after [`P2P_MAX_ACK_DELAY`], instead of every other packet.
+///
+/// Guardians send each other a small AlephBFT unit every round, so without
+/// this almost every packet they send is answered by an ACK-only packet of its
+/// own: in a lab federation of ten guardians, about half of all P2P packets.
+/// With it, a peer sends one ACK for all the units it received within the
+/// delay. noq does not add a delayed ACK to packets it sends anyway, so the
+/// ACK still goes in a packet of its own; there are just fewer of them. The
+/// requested delay also counts towards the probe timeout, so a lost tail
+/// packet is resent up to that much later. The QUIC ACK frequency extension
+/// is a transport parameter, so a peer without it keeps acknowledging as
+/// before.
+fn p2p_ack_frequency() -> AckFrequencyConfig {
+    let mut config = AckFrequencyConfig::default();
+    config
+        .ack_eliciting_threshold(VarInt::from_u32(P2P_ACK_ELICITING_THRESHOLD))
+        .max_ack_delay(Some(P2P_MAX_ACK_DELAY));
+    config
+}
+
+/// See [`p2p_ack_frequency`].
+const P2P_ACK_ELICITING_THRESHOLD: u32 = 32;
+
+/// See [`p2p_ack_frequency`]. noq caps the delay it asks for at the larger of
+/// the round trip time and 25 ms, so on most links the delay is one round
+/// trip.
+const P2P_MAX_ACK_DELAY: Duration = Duration::from_millis(300);
 
 fn add_n0_discovery(mut builder: Builder) -> Builder {
     if !is_env_var_set_opt(FM_IROH_N0_DISCOVERY_ENABLE_ENV).unwrap_or(true) {

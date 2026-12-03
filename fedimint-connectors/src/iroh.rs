@@ -138,6 +138,8 @@ use tracing::{debug, trace, warn};
 
 use super::{DynGuaridianConnection, IGuardianConnection, ServerError, ServerResult};
 use crate::error::ConnectorError;
+#[cfg(not(target_family = "wasm"))]
+use crate::iroh_metrics::{IrohEndpointMetrics, IrohEndpointRole};
 use crate::{Connectivity, DynGatewayConnection, IConnection, IGatewayConnection, IrohPeerInfo};
 
 #[derive(Clone)]
@@ -263,6 +265,8 @@ impl IrohConnector {
                     .bind()
                     .await
                     .map_err(|err| ConnectorError::Transport(err.into()))?;
+                #[cfg(not(target_family = "wasm"))]
+                IrohEndpointMetrics::process_wide().add_v0(IrohEndpointRole::ClientV0, &endpoint);
                 debug!(
                     target: LOG_NET_IROH,
                     node_id = %endpoint.node_id(),
@@ -319,11 +323,20 @@ impl IrohConnector {
                 }
             }
 
+            #[cfg(not(target_family = "wasm"))]
+            {
+                builder = builder.dns_resolver(
+                    IrohEndpointMetrics::process_wide().dns_resolver(IrohEndpointRole::Client),
+                );
+            }
+
             let endpoint = builder
                 .transport_config(quic_transport_config_next())
                 .bind()
                 .await
                 .map_err(|err| ConnectorError::Transport(err.into()))?;
+            #[cfg(not(target_family = "wasm"))]
+            IrohEndpointMetrics::process_wide().add_v1(IrohEndpointRole::Client, &endpoint);
             debug!(
                 target: LOG_NET_IROH,
                 node_id = %endpoint.id(),
