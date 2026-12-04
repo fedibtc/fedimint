@@ -13,7 +13,7 @@ use api::{DynGlobalApi, FederationApiExt as _};
 use fedimint_connectors::error::ServerError;
 use fedimint_connectors::{ConnectorRegistry, iroh_next_endpoint_url};
 use fedimint_core::PeerId;
-use fedimint_core::config::{ClientConfig, FederationId};
+use fedimint_core::config::{ClientConfig, FederationId, PeerUrl};
 use fedimint_core::endpoint_constants::CLIENT_CONFIG_ENDPOINT;
 use fedimint_core::envs::is_running_in_test_env;
 use fedimint_core::invite_code::InviteCode;
@@ -82,16 +82,33 @@ pub async fn download_from_invite_code(
     .context("Failed to download client config")
 }
 
-/// How long a config download waits for the invite peers' guardian metadata
-/// before it continues with the configured guardian URLs.
+/// How long a config download waits for guardian metadata after the config is
+/// agreed, before it returns an API over the configured guardian URLs.
 const GUARDIAN_METADATA_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The guardian URLs of an invite peer's config, if it is the invited
+/// federation's.
+///
+/// Only the URLs are taken from this single, unverified answer: the federation
+/// id commits to them and to nothing else in the config.
+fn invite_peer_api_endpoints(
+    cfg: ClientConfig,
+    federation_id: FederationId,
+) -> Result<BTreeMap<PeerId, PeerUrl>, ServerError> {
+    if federation_id != cfg.global.calculate_federation_id() {
+        return Err(ServerError::ConditionFailed(anyhow::anyhow!(
+            "FederationId in invite code does not match client config"
+        )));
+    }
+    Ok(cfg.global.api_endpoints)
+}
 
 /// Tries to download the [`ClientConfig`] only once.
 ///
-/// When the connectors prefer Iroh 1.x endpoints, the guardians are then
-/// reached at the Iroh 1.x endpoints they advertise in their signed guardian
-/// metadata, read from the invite peers. Only the first contact uses the
-/// invite code's URLs.
+/// The config is agreed by the guardians at the URLs the federation id commits
+/// to. When the connectors prefer Iroh 1.x endpoints, the returned API then
+/// reaches guardians at the Iroh 1.x endpoints they advertise in guardian
+/// metadata signed with the keys of the agreed config.
 pub async fn try_download_client_config(
     endpoints: &ConnectorRegistry,
     api_from_invite: &DynGlobalApi,
@@ -100,19 +117,10 @@ pub async fn try_download_client_config(
 ) -> anyhow::Result<(ClientConfig, DynGlobalApi)> {
     debug!(target: LOG_CLIENT_NET, "Downloading client config from peer");
     // TODO: use new download approach based on guardian PKs
-    let query_strategy = FilterMap::new(move |cfg: ClientConfig| {
-        if federation_id != cfg.global.calculate_federation_id() {
-            return Err(ServerError::ConditionFailed(anyhow::anyhow!(
-                "FederationId in invite code does not match client config"
-            )));
-        }
+    let query_strategy =
+        FilterMap::new(move |cfg: ClientConfig| invite_peer_api_endpoints(cfg, federation_id));
 
-        Ok(cfg.global)
-    });
-
-    // The federation id commits to the global config, so its guardian URLs and
-    // keys are authentic even though only one guardian sent them.
-    let global = api_from_invite
+    let api_endpoints = api_from_invite
         .request_with_strategy(
             query_strategy,
             CLIENT_CONFIG_ENDPOINT.to_owned(),
@@ -120,42 +128,10 @@ pub async fn try_download_client_config(
         )
         .await?;
 
-    let guardian_metadata = if endpoints.iroh_next_enabled()
-        && global
-            .api_endpoints
-            .values()
-            .any(|peer_url| peer_url.url.scheme() == "iroh")
-        && let Some(guardian_pub_keys) = &global.broadcast_public_keys
-    {
-        fedimint_core::runtime::timeout(
-            GUARDIAN_METADATA_TIMEOUT,
-            fetch_verified_guardian_metadata(api_from_invite, guardian_pub_keys),
-        )
-        .await
-        .unwrap_or_else(|_| {
-            debug!(target: LOG_CLIENT_NET, "Invite peers sent no guardian metadata in time");
-            BTreeMap::new()
-        })
-    } else {
-        BTreeMap::new()
-    };
-
     // now we can build an api for all guardians and download the client config
-    let api_endpoints = global
-        .api_endpoints
-        .iter()
-        .filter_map(|(peer, peer_url)| {
-            let url = guardian_api_url(
-                *peer,
-                &peer_url.url,
-                guardian_metadata
-                    .get(peer)
-                    .map(SignedGuardianMetadata::guardian_metadata),
-                None,
-                endpoints.iroh_next_enabled(),
-            )?;
-            Some((*peer, url))
-        })
+    let api_endpoints = api_endpoints
+        .into_iter()
+        .map(|(peer, url)| (peer, url.url))
         .collect();
 
     debug!(target: LOG_CLIENT_NET, "Verifying client config with all peers");
@@ -172,19 +148,78 @@ pub async fn try_download_client_config(
         bail!("Obtained client config has different federation id");
     }
 
-    Ok((client_config, api_full))
+    if !endpoints.iroh_next_enabled()
+        || !client_config
+            .global
+            .api_endpoints
+            .values()
+            .any(|peer_url| peer_url.url.scheme() == "iroh")
+    {
+        return Ok((client_config, api_full));
+    }
+    let Some(guardian_pub_keys) = &client_config.global.broadcast_public_keys else {
+        return Ok((client_config, api_full));
+    };
+    let Ok(metadata) = fedimint_core::runtime::timeout(
+        GUARDIAN_METADATA_TIMEOUT,
+        fetch_verified_guardian_metadata(&api_full, guardian_pub_keys),
+    )
+    .await
+    else {
+        debug!(target: LOG_CLIENT_NET, "Guardians sent no metadata in time");
+        return Ok((client_config, api_full));
+    };
+    let urls = guardian_urls_from_metadata(
+        &client_config,
+        &metadata,
+        true,
+        fedimint_core::time::duration_since_epoch(),
+    );
+    let api = DynGlobalApi::new(endpoints.clone(), urls, api_secret.as_deref())?;
+    Ok((client_config, api))
 }
 
-/// The first guardian metadata set an invite peer returns whose every entry is
-/// signed by its guardian. Empty if no invite peer returns one.
+/// Each guardian's URL, given guardian metadata checked against the guardian
+/// keys of the agreed `config`. Metadata not signed by its guardian's key in
+/// `config` is ignored.
+fn guardian_urls_from_metadata(
+    config: &ClientConfig,
+    metadata: &BTreeMap<PeerId, SignedGuardianMetadata>,
+    iroh_next: bool,
+    now: Duration,
+) -> BTreeMap<PeerId, SafeUrl> {
+    let keys = config.global.broadcast_public_keys.as_ref();
+    config
+        .global
+        .api_endpoints
+        .iter()
+        .filter_map(|(peer, peer_url)| {
+            let verified = metadata.get(peer).filter(|signed| {
+                keys.and_then(|keys| keys.get(peer))
+                    .is_some_and(|key| signed.verify(SECP256K1, key, now).is_ok())
+            });
+            let url = guardian_api_url(
+                *peer,
+                &peer_url.url,
+                verified.map(SignedGuardianMetadata::guardian_metadata),
+                None,
+                iroh_next,
+            )?;
+            Some((*peer, url))
+        })
+        .collect()
+}
+
+/// The first guardian metadata set a guardian returns whose every entry is
+/// signed by its guardian. Empty if no guardian returns one.
 async fn fetch_verified_guardian_metadata(
-    api_from_invite: &DynGlobalApi,
+    api: &DynGlobalApi,
     guardian_pub_keys: &BTreeMap<PeerId, PublicKey>,
 ) -> BTreeMap<PeerId, SignedGuardianMetadata> {
-    let mut requests = api_from_invite
+    let mut requests = api
         .all_peers()
         .iter()
-        .map(|peer| async move { (*peer, api_from_invite.guardian_metadata(*peer).await) })
+        .map(|peer| async move { (*peer, api.guardian_metadata(*peer).await) })
         .collect::<FuturesUnordered<_>>();
     while let Some((peer, response)) = requests.next().await {
         let verified = response.map_err(anyhow::Error::from).and_then(|metadata| {
@@ -200,7 +235,7 @@ async fn fetch_verified_guardian_metadata(
                 target: LOG_CLIENT_NET,
                 %peer,
                 err = %err.fmt_compact_anyhow(),
-                "Ignoring guardian metadata from invite peer"
+                "Ignoring guardian metadata"
             ),
         }
     }
