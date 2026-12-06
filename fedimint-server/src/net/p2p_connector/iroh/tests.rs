@@ -99,3 +99,75 @@ async fn production_connectors_exchange_messages_over_direct_override() -> anyho
 
     Ok(())
 }
+
+/// A dialer waits only its own idle timeout for a handshake. Guardian P2P keeps
+/// 0.12's 60s so that a peer whose first answer is late by more than 0.13's 5s
+/// is still reached, see [`super::endpoint::P2P_IDLE_TIMEOUT`].
+#[tokio::test]
+async fn guardian_dial_survives_a_peer_answering_late() -> anyhow::Result<()> {
+    const STALL: std::time::Duration = std::time::Duration::from_secs(8);
+
+    let secret_a = SecretKey::from_bytes(&[3; 32]);
+    let secret_b = SecretKey::from_bytes(&[4; 32]);
+    let node_id_b = secret_b.public();
+    let peer_a = PeerId::from(0);
+    let peer_b = PeerId::from(1);
+    let node_ids = BTreeMap::from([(peer_a, secret_a.public()), (peer_b, secret_b.public())]);
+    let connector_a = IrohConnector::new_no_overrides(
+        secret_a,
+        SocketAddr::from(([127, 0, 0, 1], 0)),
+        None,
+        Vec::new(),
+        node_ids.clone(),
+    )
+    .await?;
+
+    // Peer B runs alone on a single-threaded runtime, so blocking that thread
+    // stalls everything B's endpoint does, as a peer that cannot answer.
+    let (sockets_tx, sockets_rx) = tokio::sync::oneshot::channel();
+    let (stall_tx, stall_rx) = tokio::sync::oneshot::channel::<()>();
+    let peer_b_thread = std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime builds")
+            .block_on(async move {
+                let connector_b = IrohConnector::new_no_overrides(
+                    secret_b,
+                    SocketAddr::from(([127, 0, 0, 1], 0)),
+                    None,
+                    Vec::new(),
+                    node_ids,
+                )
+                .await?;
+                sockets_tx
+                    .send(connector_b.endpoint.bound_sockets())
+                    .expect("test waits for the sockets");
+                stall_rx.await?;
+                std::thread::sleep(STALL);
+                let (peer, incoming) =
+                    <IrohConnector as IP2PConnector<u64>>::accept(&connector_b).await?;
+                anyhow::ensure!(peer == peer_a, "accepted {peer}, expected {peer_a}");
+                incoming.receive().await?.read_to_end().await
+            })
+    });
+    let connector_a = connector_a.with_connection_override(
+        node_id_b,
+        NodeAddr::new(node_id_b).with_direct_addresses(sockets_rx.await?),
+    );
+
+    stall_tx.send(()).expect("peer B waits for the stall");
+    let started = std::time::Instant::now();
+    let outgoing = <IrohConnector as IP2PConnector<u64>>::connect(&connector_a, peer_b).await?;
+    assert!(
+        started.elapsed() > std::time::Duration::from_secs(5),
+        "peer B answered before the stall ended"
+    );
+    outgoing.send(42).await?;
+
+    let received = tokio::task::spawn_blocking(move || peer_b_thread.join())
+        .await?
+        .expect("peer B does not panic")?;
+    assert_eq!(received, 42);
+    Ok(())
+}

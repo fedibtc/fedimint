@@ -153,8 +153,9 @@ pub struct Features {
     /// this many milliseconds; missing means quiescence is off
     /// ([`fedimint_server_core::quiescence`]).
     pub aleph_idle_round_delay_ms: Option<u64>,
-    /// Kill switch: give iroh endpoints 0.12's QUIC timeouts, 60s idle and 30s
-    /// keep-alive, instead of 0.13's 5s and 1s. Endpoints fix their timeouts
+    /// Kill switch: give the API iroh endpoints 0.12's QUIC timeouts, 60s idle
+    /// and 30s keep-alive, instead of 0.13's 5s and 1s. The guardian P2P
+    /// endpoint always has 0.12's. Endpoints fix their timeouts
     /// when they are built, so only [`FM_FEATURES_ENV`] sets this; frames
     /// change it at the next process start.
     pub iroh_legacy_timeouts: bool,
