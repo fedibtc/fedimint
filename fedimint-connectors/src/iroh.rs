@@ -17,7 +17,9 @@ use fedimint_core::module::{
     ApiError, ApiMethod, ApiRequestErased, FEDIMINT_API_ALPN, FEDIMINT_GATEWAY_ALPN,
     IrohApiRequest, IrohGatewayRequest, IrohGatewayResponse,
 };
-use fedimint_core::net::iroh::{iroh_idle_timeout, iroh_keep_alive_interval};
+use fedimint_core::net::iroh::{
+    iroh_idle_timeout, iroh_keep_alive_interval, iroh_transport_config,
+};
 
 /// The maximum number of bytes we are willing to buffer when reading an API
 /// response from an iroh QUIC stream. This must be large enough to accommodate
@@ -261,7 +263,7 @@ impl IrohConnector {
                 }
 
                 let endpoint = builder
-                    .transport_config(quic_transport_config())
+                    .transport_config(iroh_transport_config())
                     .bind()
                     .await
                     .map_err(|err| ConnectorError::Transport(err.into()))?;
@@ -331,7 +333,7 @@ impl IrohConnector {
             }
 
             let endpoint = builder
-                .transport_config(quic_transport_config_next())
+                .transport_config(iroh_next_transport_config())
                 .bind()
                 .await
                 .map_err(|err| ConnectorError::Transport(err.into()))?;
@@ -506,11 +508,9 @@ impl crate::Connector for IrohConnector {
     async fn connect_gateway(&self, url: &SafeUrl) -> Result<DynGatewayConnection, ConnectorError> {
         let node_id = Self::node_id_from_url(url)?;
         if let Some(node_addr) = self.connection_overrides.get(&node_id).cloned() {
-            let conn = self
-                .stable
-                .connect(node_addr.clone(), FEDIMINT_GATEWAY_ALPN)
+            let conn = connect_stable(&self.stable, node_addr.clone(), FEDIMINT_GATEWAY_ALPN)
                 .await
-                .map_err(|err| ConnectorError::Transport(err.into()))?;
+                .map_err(ConnectorError::Transport)?;
 
             #[cfg(not(target_family = "wasm"))]
             Self::spawn_connection_monitoring_stable(
@@ -521,11 +521,9 @@ impl crate::Connector for IrohConnector {
 
             Ok(IGatewayConnection::into_dyn(conn))
         } else {
-            let conn = self
-                .stable
-                .connect(node_id, FEDIMINT_GATEWAY_ALPN)
+            let conn = connect_stable(&self.stable, node_id, FEDIMINT_GATEWAY_ALPN)
                 .await
-                .map_err(|err| ConnectorError::Transport(err.into()))?;
+                .map_err(ConnectorError::Transport)?;
             Ok(IGatewayConnection::into_dyn(conn))
         }
     }
@@ -733,8 +731,7 @@ impl IrohConnector {
         let conn = match node_addr.clone() {
             Some(node_addr) => {
                 trace!(target: LOG_NET_IROH, %node_id, "Using a connectivity override for connection");
-                let conn = self.stable
-                    .connect(node_addr.clone(), FEDIMINT_API_ALPN)
+                let conn = connect_stable(&self.stable, node_addr.clone(), FEDIMINT_API_ALPN)
                     .await;
 
                 #[cfg(not(target_family = "wasm"))]
@@ -747,8 +744,8 @@ impl IrohConnector {
                 }
                 conn
             }
-            None => self.stable.connect(node_id, FEDIMINT_API_ALPN).await,
-        }.map_err(|err| ServerError::Connection(err.into()))?;
+            None => connect_stable(&self.stable, node_id, FEDIMINT_API_ALPN).await,
+        }.map_err(ServerError::Connection)?;
 
         Ok(conn)
     }
@@ -769,8 +766,7 @@ impl IrohConnector {
             Some(node_addr) => {
                 trace!(target: LOG_NET_IROH, %node_id, "Using a connectivity override for connection");
                 let node_addr = node_addr_stable_to_next(&node_addr);
-                let conn = endpoint_next
-                    .connect(node_addr.clone(), FEDIMINT_API_ALPN)
+                let conn = connect_next(&endpoint_next, node_addr.clone(), FEDIMINT_API_ALPN)
                     .await;
 
                 #[cfg(not(target_family = "wasm"))]
@@ -784,10 +780,7 @@ impl IrohConnector {
 
                 conn
             }
-            None => endpoint_next.connect(
-                next_node_id,
-                FEDIMINT_API_ALPN
-            ).await,
+            None => connect_next(&endpoint_next, next_node_id, FEDIMINT_API_ALPN).await,
         }
         .map_err(|err| ServerError::Connection(err.into()))?;
 
@@ -802,22 +795,41 @@ impl IrohConnector {
     }
 }
 
-/// QUIC transport config with explicit idle timeout and keep-alive
-/// for the stable iroh endpoint.
-fn quic_transport_config() -> iroh::endpoint::TransportConfig {
-    let mut config = iroh::endpoint::TransportConfig::default();
-    config.max_idle_timeout(Some(
-        iroh_idle_timeout()
-            .try_into()
-            .expect("idle timeout fits in IdleTimeout"),
-    ));
-    config.keep_alive_interval(Some(iroh_keep_alive_interval()));
-    config
+/// Connect on an iroh 0.35 endpoint with the current iroh timeouts, which can
+/// differ from the ones the endpoint was built with.
+async fn connect_stable(
+    endpoint: &iroh::Endpoint,
+    node_addr: impl Into<NodeAddr>,
+    alpn: &[u8],
+) -> Result<iroh::endpoint::Connection, Box<dyn std::error::Error + Send + Sync>> {
+    let options = iroh::endpoint::ConnectOptions::new()
+        .with_transport_config(Arc::new(iroh_transport_config()));
+    Ok(endpoint
+        .connect_with_opts(node_addr, alpn, options)
+        .await?
+        .await?)
 }
 
-/// QUIC transport config with explicit idle timeout and keep-alive
-/// for the next iroh endpoint.
-fn quic_transport_config_next() -> iroh_next::endpoint::QuicTransportConfig {
+/// Connect on an iroh 1.0 endpoint with the current iroh timeouts, which can
+/// differ from the ones the endpoint was built with.
+async fn connect_next(
+    endpoint: &iroh_next::Endpoint,
+    endpoint_addr: impl Into<iroh_next::EndpointAddr>,
+    alpn: &[u8],
+) -> Result<iroh_next::endpoint::Connection, iroh_next::endpoint::ConnectError> {
+    let options = iroh_next::endpoint::ConnectOptions::new()
+        .with_transport_config(iroh_next_transport_config());
+    // `?` wraps both stages in `ConnectError`, as `Endpoint::connect` does, so
+    // `connection_failure_kind` classifies the failures the same way.
+    Ok(endpoint
+        .connect_with_opts(endpoint_addr, alpn, options)
+        .await?
+        .await?)
+}
+
+/// The iroh 1.0 QUIC transport config for a new API or client connection,
+/// with the current [`iroh_idle_timeout`] and [`iroh_keep_alive_interval`].
+pub fn iroh_next_transport_config() -> iroh_next::endpoint::QuicTransportConfig {
     iroh_next::endpoint::QuicTransportConfig::builder()
         .max_idle_timeout(Some(
             iroh_idle_timeout()

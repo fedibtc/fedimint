@@ -57,10 +57,14 @@ use crate::net::p2p_connector::dns_sanitize;
 /// Boolean environment switch selecting driven DKG over the stdin socket.
 pub const FM_DKG_CTRL_ENV: &str = "FM_DKG_CTRL";
 
-/// JSON [`Features`] a `fedimintd` process starts with (fedibtc fork). The
-/// only source of features fixed at process start, such as
-/// [`Features::iroh_legacy_timeouts`].
+/// JSON [`Features`] a `fedimintd` process starts with (fedibtc fork), applied
+/// before any iroh endpoint is built.
 pub const FM_FEATURES_ENV: &str = "FM_FEATURES";
+
+/// Serializes the tests that apply [`Features`], since every application
+/// writes every process-wide switch.
+#[cfg(test)]
+pub(crate) static FEATURES_SWITCH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Current driven-DKG wire protocol version.
 pub const PROTOCOL_VERSION: u32 = 2;
@@ -153,11 +157,10 @@ pub struct Features {
     /// this many milliseconds; missing means quiescence is off
     /// ([`fedimint_server_core::quiescence`]).
     pub aleph_idle_round_delay_ms: Option<u64>,
-    /// Kill switch: give the API iroh endpoints 0.12's QUIC timeouts, 60s idle
-    /// and 30s keep-alive, instead of 0.13's 5s and 1s. The guardian P2P
-    /// endpoint always has 0.12's. Endpoints fix their timeouts
-    /// when they are built, so only [`FM_FEATURES_ENV`] sets this; frames
-    /// change it at the next process start.
+    /// Kill switch: give new API and client iroh connections 0.12's QUIC
+    /// timeouts, 60s idle and 30s keep-alive, instead of 0.13's 5s and 1s.
+    /// Connections already open keep the timeouts they negotiated until they
+    /// reconnect. The guardian P2P endpoint always has 0.12's.
     pub iroh_legacy_timeouts: bool,
     /// Kill switch: vote the walletv2 block count as 0.12 does
     /// ([`fedimint_server_core::walletv2_vote_delay`]).
@@ -182,8 +185,8 @@ impl Features {
         Ok(())
     }
 
-    /// Switch this process to all of these features, including those fixed at
-    /// process start.
+    /// Switch this process to these features at start, logging the iroh
+    /// timeouts it starts with.
     fn apply_at_start(&self) {
         fedimint_core::net::iroh::set_legacy_timeouts(self.iroh_legacy_timeouts);
         tracing::info!(
@@ -195,8 +198,17 @@ impl Features {
         self.apply();
     }
 
-    /// Switch this process to the runtime features among these.
+    /// Switch this process to these features.
     fn apply(&self) {
+        let previous = fedimint_core::net::iroh::set_legacy_timeouts(self.iroh_legacy_timeouts);
+        if previous != self.iroh_legacy_timeouts {
+            tracing::info!(
+                target: fedimint_logging::LOG_CONSENSUS,
+                safe_to_share = true,
+                iroh_legacy_timeouts = self.iroh_legacy_timeouts,
+                "Iroh timeouts switched"
+            );
+        }
         let idle_round_delay = self.aleph_idle_round_delay_ms.map(Duration::from_millis);
         let previous = fedimint_server_core::quiescence::set_idle_round_delay(idle_round_delay);
         if previous != idle_round_delay {
