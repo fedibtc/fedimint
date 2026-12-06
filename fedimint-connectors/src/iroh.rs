@@ -18,7 +18,7 @@ use fedimint_core::module::{
     IrohApiRequest, IrohGatewayRequest, IrohGatewayResponse,
 };
 use fedimint_core::net::iroh::{
-    iroh_idle_timeout, iroh_keep_alive_interval, iroh_transport_config,
+    iroh_idle_timeout, iroh_keep_alive_interval, iroh_transport_config, legacy_timeouts,
 };
 
 /// The maximum number of bytes we are willing to buffer when reading an API
@@ -263,7 +263,7 @@ impl IrohConnector {
                 }
 
                 let endpoint = builder
-                    .transport_config(iroh_transport_config())
+                    .transport_config(iroh_transport_config(legacy_timeouts()))
                     .bind()
                     .await
                     .map_err(|err| ConnectorError::Transport(err.into()))?;
@@ -333,7 +333,7 @@ impl IrohConnector {
             }
 
             let endpoint = builder
-                .transport_config(iroh_next_transport_config())
+                .transport_config(iroh_next_transport_config(legacy_timeouts()))
                 .bind()
                 .await
                 .map_err(|err| ConnectorError::Transport(err.into()))?;
@@ -803,7 +803,7 @@ async fn connect_stable(
     alpn: &[u8],
 ) -> Result<iroh::endpoint::Connection, Box<dyn std::error::Error + Send + Sync>> {
     let options = iroh::endpoint::ConnectOptions::new()
-        .with_transport_config(Arc::new(iroh_transport_config()));
+        .with_transport_config(Arc::new(iroh_transport_config(legacy_timeouts())));
     Ok(endpoint
         .connect_with_opts(node_addr, alpn, options)
         .await?
@@ -818,7 +818,7 @@ async fn connect_next(
     alpn: &[u8],
 ) -> Result<iroh_next::endpoint::Connection, iroh_next::endpoint::ConnectError> {
     let options = iroh_next::endpoint::ConnectOptions::new()
-        .with_transport_config(iroh_next_transport_config());
+        .with_transport_config(iroh_next_transport_config(legacy_timeouts()));
     // `?` wraps both stages in `ConnectError`, as `Endpoint::connect` does, so
     // `connection_failure_kind` classifies the failures the same way.
     Ok(endpoint
@@ -828,15 +828,15 @@ async fn connect_next(
 }
 
 /// The iroh 1.0 QUIC transport config for a new API or client connection,
-/// with the current [`iroh_idle_timeout`] and [`iroh_keep_alive_interval`].
-pub fn iroh_next_transport_config() -> iroh_next::endpoint::QuicTransportConfig {
+/// with [`iroh_idle_timeout`] and [`iroh_keep_alive_interval`] for `legacy`.
+pub fn iroh_next_transport_config(legacy: bool) -> iroh_next::endpoint::QuicTransportConfig {
     iroh_next::endpoint::QuicTransportConfig::builder()
         .max_idle_timeout(Some(
-            iroh_idle_timeout()
+            iroh_idle_timeout(legacy)
                 .try_into()
                 .expect("idle timeout fits in IdleTimeout"),
         ))
-        .keep_alive_interval(iroh_keep_alive_interval())
+        .keep_alive_interval(iroh_keep_alive_interval(legacy))
         .build()
 }
 

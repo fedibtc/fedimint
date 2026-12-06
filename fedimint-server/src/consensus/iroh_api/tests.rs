@@ -14,7 +14,7 @@ use super::{
     ApiError, ApiMethod, Arc, BTreeMap, Duration, IROH_API_REQUEST_DURATION_SECONDS,
     IROH_API_REQUEST_RESPONSE_CODE, ModuleInstanceId, Semaphore, UNKNOWN_METHOD,
     VersionedIrohConnection, acquire_iroh_api_permit, api_server_config, api_server_config_next,
-    metric_method, record_request_metrics, run_handler,
+    current_server_config, metric_method, record_request_metrics, run_handler,
 };
 use crate::net::api::API_ENDPOINT_TIMEOUT;
 
@@ -435,6 +435,7 @@ where
 /// outlives a client that stops answering for [`PEER_STALL`], on iroh 1.0.
 async fn v1_api_connection_outlives_stalled_client(
     server: &iroh_next::Endpoint,
+    server_configs: &[Arc<iroh_next::endpoint::ServerConfig>; 2],
     legacy: bool,
 ) -> anyhow::Result<bool> {
     fedimint_core::net::iroh::set_legacy_timeouts(legacy);
@@ -466,7 +467,7 @@ async fn v1_api_connection_outlives_stalled_client(
         .accept()
         .await
         .context("server endpoint closed")?
-        .accept_with(api_server_config_next(server, TEST_ALPN))?
+        .accept_with(current_server_config(server_configs))?
         .await?;
     let closed = tokio::time::timeout(OBSERVE, connection.closed())
         .await
@@ -483,6 +484,7 @@ async fn v1_api_connection_outlives_stalled_client(
 /// As [`v1_api_connection_outlives_stalled_client`], on iroh 0.35.
 async fn v035_api_connection_outlives_stalled_client(
     server: &iroh::Endpoint,
+    server_configs: &[Arc<iroh::endpoint::ServerConfig>; 2],
     legacy: bool,
 ) -> anyhow::Result<bool> {
     fedimint_core::net::iroh::set_legacy_timeouts(legacy);
@@ -508,7 +510,7 @@ async fn v035_api_connection_outlives_stalled_client(
         .accept()
         .await
         .context("server endpoint closed")?
-        .accept_with(api_server_config(server, TEST_ALPN))?
+        .accept_with(current_server_config(server_configs))?
         .await?;
     let closed = tokio::time::timeout(OBSERVE, connection.closed())
         .await
@@ -533,24 +535,29 @@ async fn api_accepts_new_connections_with_the_current_iroh_timeouts() -> anyhow:
     let v1_server = iroh_next::Endpoint::builder(Minimal)
         .relay_mode(RelayMode::Disabled)
         .alpns(vec![TEST_ALPN.to_vec()])
-        .transport_config(fedimint_connectors::iroh::iroh_next_transport_config())
+        .transport_config(fedimint_connectors::iroh::iroh_next_transport_config(true))
         .bind_addr(SocketAddr::from(([127, 0, 0, 1], 0)))?
         .bind()
         .await?;
     let v035_server = iroh::Endpoint::builder()
         .relay_mode(iroh::RelayMode::Disabled)
         .alpns(vec![TEST_ALPN.to_vec()])
-        .transport_config(fedimint_core::net::iroh::iroh_transport_config())
+        .transport_config(fedimint_core::net::iroh::iroh_transport_config(true))
         .bind_addr_v4(std::net::SocketAddrV4::new(
             std::net::Ipv4Addr::LOCALHOST,
             0,
         ))
         .bind()
         .await?;
+    // Built once, as the API listeners do.
+    let v1_configs =
+        [false, true].map(|legacy| api_server_config_next(&v1_server, TEST_ALPN, legacy));
+    let v035_configs =
+        [false, true].map(|legacy| api_server_config(&v035_server, TEST_ALPN, legacy));
 
     let (v1_off, v035_off) = tokio::try_join!(
-        v1_api_connection_outlives_stalled_client(&v1_server, false),
-        v035_api_connection_outlives_stalled_client(&v035_server, false),
+        v1_api_connection_outlives_stalled_client(&v1_server, &v1_configs, false),
+        v035_api_connection_outlives_stalled_client(&v035_server, &v035_configs, false),
     )?;
     assert!(
         !v1_off,
@@ -562,8 +569,8 @@ async fn api_accepts_new_connections_with_the_current_iroh_timeouts() -> anyhow:
     );
 
     let (v1_legacy, v035_legacy) = tokio::try_join!(
-        v1_api_connection_outlives_stalled_client(&v1_server, true),
-        v035_api_connection_outlives_stalled_client(&v035_server, true),
+        v1_api_connection_outlives_stalled_client(&v1_server, &v1_configs, true),
+        v035_api_connection_outlives_stalled_client(&v035_server, &v035_configs, true),
     )?;
     assert!(
         v1_legacy,

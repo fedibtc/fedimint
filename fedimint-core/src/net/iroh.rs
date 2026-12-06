@@ -55,9 +55,15 @@ pub fn set_legacy_timeouts(legacy: bool) -> bool {
     LEGACY_TIMEOUTS.swap(legacy, Ordering::Relaxed)
 }
 
+/// Whether new API and client iroh connections use 0.12's timeouts. Read it
+/// once per connection and derive every timeout from that one value.
+pub fn legacy_timeouts() -> bool {
+    LEGACY_TIMEOUTS.load(Ordering::Relaxed)
+}
+
 /// The QUIC idle timeout for a new API or client iroh connection.
-pub fn iroh_idle_timeout() -> Duration {
-    if LEGACY_TIMEOUTS.load(Ordering::Relaxed) {
+pub fn iroh_idle_timeout(legacy: bool) -> Duration {
+    if legacy {
         LEGACY_IROH_IDLE_TIMEOUT
     } else {
         IROH_IDLE_TIMEOUT
@@ -65,8 +71,8 @@ pub fn iroh_idle_timeout() -> Duration {
 }
 
 /// The QUIC keep-alive interval for a new API or client iroh connection.
-pub fn iroh_keep_alive_interval() -> Duration {
-    if LEGACY_TIMEOUTS.load(Ordering::Relaxed) {
+pub fn iroh_keep_alive_interval(legacy: bool) -> Duration {
+    if legacy {
         LEGACY_IROH_KEEP_ALIVE_INTERVAL
     } else {
         IROH_KEEP_ALIVE_INTERVAL
@@ -74,17 +80,17 @@ pub fn iroh_keep_alive_interval() -> Duration {
 }
 
 /// The iroh 0.35 QUIC transport config for a new API or client connection,
-/// with the current [`iroh_idle_timeout`] and [`iroh_keep_alive_interval`].
-pub fn iroh_transport_config() -> TransportConfig {
+/// with [`iroh_idle_timeout`] and [`iroh_keep_alive_interval`] for `legacy`.
+pub fn iroh_transport_config(legacy: bool) -> TransportConfig {
     let mut transport_config = TransportConfig::default();
     transport_config.max_idle_timeout(Some(
-        iroh_idle_timeout()
+        iroh_idle_timeout(legacy)
             .try_into()
             .expect("idle timeout fits in IdleTimeout"),
     ));
     // Iroh's default builder sets keep_alive_interval to 1s, but since we're
     // providing a custom TransportConfig we need to set it explicitly.
-    transport_config.keep_alive_interval(Some(iroh_keep_alive_interval()));
+    transport_config.keep_alive_interval(Some(iroh_keep_alive_interval(legacy)));
     transport_config
 }
 
@@ -167,7 +173,7 @@ pub async fn build_iroh_endpoint(
         .relay_mode(relay_mode)
         .secret_key(secret_key)
         .alpns(vec![alpn.to_vec()])
-        .transport_config(iroh_transport_config());
+        .transport_config(iroh_transport_config(legacy_timeouts()));
 
     let builder = match bind_addr {
         SocketAddr::V4(addr_v4) => builder.bind_addr_v4(addr_v4),

@@ -1397,6 +1397,8 @@ impl Drop for QueuedFramesPeer {
 /// is on, which applies to connections that are already open.
 #[tokio::test]
 async fn arrival_order_reads_past_a_stalled_frame_unless_switched_off() {
+    // A features frame applied by another test sets this switch too.
+    let _features = crate::config::driven::FEATURES_SWITCH.lock().await;
     let _switch = SEQUENTIAL_FRAME_READS_SWITCH.lock().await;
     set_sequential_frame_reads(false);
 

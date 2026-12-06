@@ -8,7 +8,7 @@ use std::time::Duration;
 use fedimint_connectors::iroh::iroh_next_transport_config;
 use fedimint_core::core::ModuleInstanceId;
 use fedimint_core::module::{ApiEndpoint, ApiError, ApiMethod, FEDIMINT_API_ALPN, IrohApiRequest};
-use fedimint_core::net::iroh::iroh_transport_config;
+use fedimint_core::net::iroh::{iroh_transport_config, legacy_timeouts};
 use fedimint_core::task::TaskGroup;
 use fedimint_core::util::FmtCompact as _;
 use fedimint_logging::LOG_NET_API;
@@ -48,6 +48,8 @@ pub(super) async fn run_iroh_api(
     endpoint: Endpoint,
     task_group: TaskGroup,
 ) {
+    let server_configs =
+        [false, true].map(|legacy| api_server_config(&endpoint, FEDIMINT_API_ALPN, legacy));
     loop {
         match endpoint.accept().await {
             Some(incoming) => {
@@ -58,7 +60,7 @@ pub(super) async fn run_iroh_api(
                     "connection",
                 )
                 .await;
-                let server_config = api_server_config(&endpoint, FEDIMINT_API_ALPN);
+                let server_config = current_server_config(&server_configs);
                 task_group.spawn_cancellable_silent(
                     "handle-iroh-connection",
                     handle_incoming(
@@ -81,23 +83,33 @@ pub(super) async fn run_iroh_api(
     }
 }
 
-/// The config to accept one iroh 0.35 API connection with. Built per
-/// connection, so a runtime switch of the iroh timeouts reaches every
-/// connection accepted after it.
-fn api_server_config(endpoint: &Endpoint, alpn: &[u8]) -> Arc<ServerConfig> {
-    Arc::new(endpoint.create_server_config(vec![alpn.to_vec()], Arc::new(iroh_transport_config())))
+/// Of the configs built by [`api_server_config`] or [`api_server_config_next`]
+/// for `[false, true]`, the one for the current iroh timeouts.
+fn current_server_config<C>(server_configs: &[Arc<C>; 2]) -> Arc<C> {
+    server_configs[usize::from(legacy_timeouts())].clone()
 }
 
-/// The config to accept one iroh 1.0 API connection with, see
+/// The config to accept iroh 0.35 API connections with the timeouts for
+/// `legacy`. The listener builds one for each value once, so connections keep
+/// sharing a TLS config, and picks one per connection, so a runtime switch of
+/// the iroh timeouts reaches every connection accepted after it.
+fn api_server_config(endpoint: &Endpoint, alpn: &[u8], legacy: bool) -> Arc<ServerConfig> {
+    Arc::new(
+        endpoint.create_server_config(vec![alpn.to_vec()], Arc::new(iroh_transport_config(legacy))),
+    )
+}
+
+/// The config to accept iroh 1.0 API connections with, see
 /// [`api_server_config`].
 fn api_server_config_next(
     endpoint: &iroh_next::Endpoint,
     alpn: &[u8],
+    legacy: bool,
 ) -> Arc<iroh_next::endpoint::ServerConfig> {
     Arc::new(
         endpoint
             .create_server_config_builder(vec![alpn.to_vec()])
-            .set_transport_config(iroh_next_transport_config())
+            .set_transport_config(iroh_next_transport_config(legacy))
             .build(),
     )
 }
@@ -515,6 +527,8 @@ pub(super) async fn run_iroh_api_next(
     endpoint: iroh_next::Endpoint,
     task_group: TaskGroup,
 ) {
+    let server_configs =
+        [false, true].map(|legacy| api_server_config_next(&endpoint, FEDIMINT_API_ALPN, legacy));
     loop {
         match endpoint.accept().await {
             Some(incoming) => {
@@ -525,7 +539,7 @@ pub(super) async fn run_iroh_api_next(
                     "connection",
                 )
                 .await;
-                let server_config = api_server_config_next(&endpoint, FEDIMINT_API_ALPN);
+                let server_config = current_server_config(&server_configs);
                 task_group.spawn_cancellable_silent(
                     "handle-iroh-next-connection",
                     handle_incoming_next(

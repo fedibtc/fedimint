@@ -218,7 +218,12 @@ async fn features_flow_only_after_consensus_starts() {
 async fn start_features_and_frames_switch_the_iroh_timeouts() {
     use std::time::Duration;
 
-    use fedimint_core::net::iroh::{iroh_idle_timeout, iroh_keep_alive_interval};
+    use fedimint_core::net::iroh::{iroh_idle_timeout, iroh_keep_alive_interval, legacy_timeouts};
+
+    assert_eq!(iroh_idle_timeout(true), Duration::from_secs(60));
+    assert_eq!(iroh_keep_alive_interval(true), Duration::from_secs(30));
+    assert_eq!(iroh_idle_timeout(false), Duration::from_secs(5));
+    assert_eq!(iroh_keep_alive_interval(false), Duration::from_secs(1));
 
     let _switch = super::FEATURES_SWITCH.lock().await;
     let legacy: Features =
@@ -226,19 +231,16 @@ async fn start_features_and_frames_switch_the_iroh_timeouts() {
     assert!(!legacy.walletv2_legacy_vote_delay);
 
     legacy.apply_at_start();
-    assert_eq!(iroh_idle_timeout(), Duration::from_secs(60));
-    assert_eq!(iroh_keep_alive_interval(), Duration::from_secs(30));
+    assert!(legacy_timeouts());
 
     Features::default().apply();
-    assert_eq!(iroh_idle_timeout(), Duration::from_secs(5));
-    assert_eq!(iroh_keep_alive_interval(), Duration::from_secs(1));
+    assert!(!legacy_timeouts());
 
     legacy.apply();
-    assert_eq!(iroh_idle_timeout(), Duration::from_secs(60));
-    assert_eq!(iroh_keep_alive_interval(), Duration::from_secs(30));
+    assert!(legacy_timeouts());
 
     Features::default().apply_at_start();
-    assert_eq!(iroh_idle_timeout(), Duration::from_secs(5));
+    assert!(!legacy_timeouts());
 }
 
 #[tokio::test]

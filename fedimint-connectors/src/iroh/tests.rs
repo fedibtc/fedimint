@@ -423,12 +423,12 @@ async fn connections_take_the_current_iroh_timeouts() -> anyhow::Result<()> {
     fedimint_core::net::iroh::set_legacy_timeouts(true);
     let v1_client = iroh_next::Endpoint::builder(iroh_next::endpoint::presets::Minimal)
         .relay_mode(iroh_next::RelayMode::Disabled)
-        .transport_config(super::iroh_next_transport_config())
+        .transport_config(super::iroh_next_transport_config(true))
         .bind()
         .await?;
     let v035_client = iroh::Endpoint::builder()
         .relay_mode(iroh::RelayMode::Disabled)
-        .transport_config(fedimint_core::net::iroh::iroh_transport_config())
+        .transport_config(fedimint_core::net::iroh::iroh_transport_config(true))
         .bind()
         .await?;
 
