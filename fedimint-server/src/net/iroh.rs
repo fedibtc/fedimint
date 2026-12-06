@@ -80,7 +80,9 @@ pub(crate) async fn build_iroh_v1_endpoint(
             .relay_mode(relay_mode)
             .secret_key(secret_key)
             .alpns(vec![alpn.to_vec()])
-            .transport_config(fedimint_connectors::iroh::iroh_next_transport_config())
+            .transport_config(fedimint_connectors::iroh::iroh_next_transport_config(
+                fedimint_core::net::iroh::legacy_timeouts(),
+            ))
             .clear_ip_transports()
             .bind_addr(bind_addr)
             .context("Invalid Iroh 1.0 bind address")?
