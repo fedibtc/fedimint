@@ -44,16 +44,18 @@ const LEGACY_IROH_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Fedi: the 0.12 keep-alive interval, kept behind [`set_legacy_timeouts`].
 const LEGACY_IROH_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(30);
 
-/// Fedi kill switch for the 0.13 timeouts. Endpoints read it when they are
-/// built, so it is set once at process start, before any endpoint exists.
+/// Fedi kill switch for the 0.13 timeouts. Every new connection on the API
+/// and client endpoints reads it, so it can change at any time; connections
+/// already open keep the timeouts they negotiated until they reconnect.
 static LEGACY_TIMEOUTS: AtomicBool = AtomicBool::new(false);
 
-/// Make endpoints built from now on use 0.12's iroh timeouts.
-pub fn set_legacy_timeouts(legacy: bool) {
-    LEGACY_TIMEOUTS.store(legacy, Ordering::Relaxed);
+/// Make new API and client iroh connections use 0.12's timeouts, or 0.13's
+/// again. Returns the previous value.
+pub fn set_legacy_timeouts(legacy: bool) -> bool {
+    LEGACY_TIMEOUTS.swap(legacy, Ordering::Relaxed)
 }
 
-/// The QUIC idle timeout for a new iroh endpoint.
+/// The QUIC idle timeout for a new API or client iroh connection.
 pub fn iroh_idle_timeout() -> Duration {
     if LEGACY_TIMEOUTS.load(Ordering::Relaxed) {
         LEGACY_IROH_IDLE_TIMEOUT
@@ -62,13 +64,28 @@ pub fn iroh_idle_timeout() -> Duration {
     }
 }
 
-/// The QUIC keep-alive interval for a new iroh endpoint.
+/// The QUIC keep-alive interval for a new API or client iroh connection.
 pub fn iroh_keep_alive_interval() -> Duration {
     if LEGACY_TIMEOUTS.load(Ordering::Relaxed) {
         LEGACY_IROH_KEEP_ALIVE_INTERVAL
     } else {
         IROH_KEEP_ALIVE_INTERVAL
     }
+}
+
+/// The iroh 0.35 QUIC transport config for a new API or client connection,
+/// with the current [`iroh_idle_timeout`] and [`iroh_keep_alive_interval`].
+pub fn iroh_transport_config() -> TransportConfig {
+    let mut transport_config = TransportConfig::default();
+    transport_config.max_idle_timeout(Some(
+        iroh_idle_timeout()
+            .try_into()
+            .expect("idle timeout fits in IdleTimeout"),
+    ));
+    // Iroh's default builder sets keep_alive_interval to 1s, but since we're
+    // providing a custom TransportConfig we need to set it explicitly.
+    transport_config.keep_alive_interval(Some(iroh_keep_alive_interval()));
+    transport_config
 }
 
 pub async fn build_iroh_endpoint(
@@ -146,21 +163,11 @@ pub async fn build_iroh_endpoint(
 
     builder = add_n0_discovery(builder);
 
-    let mut transport_config = TransportConfig::default();
-    transport_config.max_idle_timeout(Some(
-        iroh_idle_timeout()
-            .try_into()
-            .expect("idle timeout fits in IdleTimeout"),
-    ));
-    // Iroh's default builder sets keep_alive_interval to 1s, but since we're
-    // providing a custom TransportConfig we need to set it explicitly.
-    transport_config.keep_alive_interval(Some(iroh_keep_alive_interval()));
-
     let builder = builder
         .relay_mode(relay_mode)
         .secret_key(secret_key)
         .alpns(vec![alpn.to_vec()])
-        .transport_config(transport_config);
+        .transport_config(iroh_transport_config());
 
     let builder = match bind_addr {
         SocketAddr::V4(addr_v4) => builder.bind_addr_v4(addr_v4),
