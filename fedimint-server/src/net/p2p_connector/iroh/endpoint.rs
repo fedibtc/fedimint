@@ -16,7 +16,6 @@ use fedimint_core::envs::{
     FM_IROH_PKARR_RESOLVER_ENABLE_ENV, FM_IROH_RELAYS_ENABLE_ENV, is_env_var_set,
     is_env_var_set_opt,
 };
-use fedimint_core::net::iroh::{iroh_idle_timeout, iroh_keep_alive_interval};
 use fedimint_core::util::SafeUrl;
 use fedimint_logging::LOG_NET_IROH;
 use iroh_next::address_lookup::{AddrFilter, DnsAddressLookup, PkarrPublisher, PkarrResolver};
@@ -24,6 +23,23 @@ use iroh_next::endpoint::presets::Empty;
 use iroh_next::endpoint::{AckFrequencyConfig, Builder, QuicTransportConfig, VarInt};
 use iroh_next::{Endpoint, RelayMode, RelayUrl, SecretKey, TransportAddr};
 use tracing::{debug, info, warn};
+
+/// Fedi: QUIC idle timeout of the guardian P2P endpoint, fedimint 0.12's.
+///
+/// The API endpoints use 0.13's 5s so that clients fail over to another
+/// guardian quickly. Guardian P2P keeps 0.12's 60s: the endpoint dials as well
+/// as accepts, and until a handshake completes a dialer waits only its own
+/// idle timeout for an answer. Iroh needs longer than 5s to recover a path
+/// that went quiet (15s for a direct path, 30s for a relayed one), so with 5s
+/// a guardian can fail every dial to a peer whose first answer is late, retry
+/// into the same state, and never reconnect, while a peer waiting 60s gets
+/// through. Consensus has no use for a faster failover between guardians:
+/// it already tolerates a missing peer.
+pub(super) const P2P_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Fedi: QUIC keep-alive interval of the guardian P2P endpoint, fedimint
+/// 0.12's, see [`P2P_IDLE_TIMEOUT`].
+pub(super) const P2P_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Build and bind an Iroh 1.0 endpoint using guardian P2P policy.
 pub(super) async fn build_iroh_endpoint(
@@ -80,11 +96,11 @@ pub(super) async fn build_iroh_endpoint(
 
     let transport_config = QuicTransportConfig::builder()
         .max_idle_timeout(Some(
-            iroh_idle_timeout()
+            P2P_IDLE_TIMEOUT
                 .try_into()
                 .expect("idle timeout fits in IdleTimeout"),
         ))
-        .keep_alive_interval(iroh_keep_alive_interval())
+        .keep_alive_interval(P2P_KEEP_ALIVE_INTERVAL)
         .ack_frequency_config(Some(p2p_ack_frequency()))
         .build();
 

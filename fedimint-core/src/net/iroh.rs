@@ -24,7 +24,8 @@ const DEFAULT_IROH_RELAYS: [&str; 2] = [
     "https://use1-1.relay.elsirion.fedimint.iroh.link/",
 ];
 
-/// QUIC idle timeout for every iroh endpoint.
+/// QUIC idle timeout for the API and client iroh endpoints. Fedi: guardian
+/// P2P keeps 0.12's 60s instead, see `fedimint-server`'s P2P endpoint.
 ///
 /// With [`IROH_KEEP_ALIVE_INTERVAL`] underneath it, a dead connection surfaces
 /// within ~5s instead of the 30s QUIC default. The negotiated idle timeout is
@@ -33,7 +34,7 @@ const DEFAULT_IROH_RELAYS: [&str; 2] = [
 /// settings stay untouched — iroh tunes those for hole punching.
 const IROH_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// QUIC keep-alive interval for every iroh endpoint, see
+/// QUIC keep-alive interval for the API and client iroh endpoints, see
 /// [`IROH_IDLE_TIMEOUT`].
 const IROH_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(1);
 
