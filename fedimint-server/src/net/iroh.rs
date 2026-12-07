@@ -6,13 +6,11 @@ use fedimint_core::envs::{
     FM_IROH_PKARR_RESOLVER_ENABLE_ENV, FM_IROH_RELAYS_ENABLE_ENV, is_env_var_set,
     is_env_var_set_opt,
 };
-use fedimint_core::net::iroh::{iroh_idle_timeout, iroh_keep_alive_interval};
 use fedimint_core::secp256k1::SecretKey;
 use fedimint_core::util::SafeUrl;
 use fedimint_derive_secret::{ChildId, DerivableSecret};
 use fedimint_logging::LOG_NET_IROH;
 use iroh_next::address_lookup::{DnsAddressLookup, PkarrPublisher, PkarrResolver};
-use iroh_next::endpoint::QuicTransportConfig;
 use iroh_next::endpoint::presets::Minimal;
 use iroh_next::{Endpoint, RelayMode};
 use tracing::{debug, info, warn};
@@ -77,21 +75,14 @@ pub(crate) async fn build_iroh_v1_endpoint(
         warn!(target: LOG_NET_IROH, "Iroh 1.0 n0 discovery is disabled");
     }
 
-    let transport_config = QuicTransportConfig::builder()
-        .max_idle_timeout(Some(
-            iroh_idle_timeout()
-                .try_into()
-                .expect("idle timeout fits in IdleTimeout"),
-        ))
-        .keep_alive_interval(iroh_keep_alive_interval())
-        .build();
-
     let endpoint = Box::pin(
         builder
             .relay_mode(relay_mode)
             .secret_key(secret_key)
             .alpns(vec![alpn.to_vec()])
-            .transport_config(transport_config)
+            .transport_config(fedimint_connectors::iroh::iroh_next_transport_config(
+                fedimint_core::net::iroh::legacy_timeouts(),
+            ))
             .clear_ip_transports()
             .bind_addr(bind_addr)
             .context("Invalid Iroh 1.0 bind address")?

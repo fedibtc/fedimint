@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::future::Future;
 use std::net::SocketAddr;
 
 use anyhow::Context as _;
@@ -12,8 +13,8 @@ use iroh_next::{EndpointAddr, RelayMode, SecretKey, TransportAddr};
 use super::{
     ApiError, ApiMethod, Arc, BTreeMap, Duration, IROH_API_REQUEST_DURATION_SECONDS,
     IROH_API_REQUEST_RESPONSE_CODE, ModuleInstanceId, Semaphore, UNKNOWN_METHOD,
-    VersionedIrohConnection, acquire_iroh_api_permit, metric_method, record_request_metrics,
-    run_handler,
+    VersionedIrohConnection, acquire_iroh_api_permit, api_server_config, api_server_config_next,
+    current_server_config, metric_method, record_request_metrics, run_handler,
 };
 use crate::net::api::API_ENDPOINT_TIMEOUT;
 
@@ -402,5 +403,186 @@ async fn iroh_v1_request_uses_shared_stream_adapter() -> anyhow::Result<()> {
     .context("Iroh v1 adapter test timed out")??;
     client.close().await;
     server.close().await;
+    Ok(())
+}
+
+/// How long the test peer stops answering. Longer than 0.13's 5s idle timeout,
+/// shorter than 0.12's 60s.
+const PEER_STALL: Duration = Duration::from_secs(8);
+
+/// How long the test watches a connection while its peer is stalled: past
+/// 0.13's 5s idle timeout, ending before the peer answers again.
+const OBSERVE: Duration = Duration::from_secs(7);
+
+/// Run `peer` on a thread of its own with a single-threaded runtime, so a
+/// blocking sleep inside it silences everything its endpoint does.
+fn spawn_peer<F, Fut>(peer: F)
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: Future<Output = anyhow::Result<()>>,
+{
+    std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime builds")
+            .block_on(peer())
+            .expect("test peer runs");
+    });
+}
+
+/// Whether an API connection accepted while the iroh timeouts are `legacy`
+/// outlives a client that stops answering for [`PEER_STALL`], on iroh 1.0.
+async fn v1_api_connection_outlives_stalled_client(
+    server: &iroh_next::Endpoint,
+    server_configs: &[Arc<iroh_next::endpoint::ServerConfig>; 2],
+    legacy: bool,
+) -> anyhow::Result<bool> {
+    fedimint_core::net::iroh::set_legacy_timeouts(legacy);
+    let server_addr = EndpointAddr::from_parts(
+        server.id(),
+        server.bound_sockets().into_iter().map(TransportAddr::Ip),
+    );
+    spawn_peer(move || async move {
+        // The client never times out first and sends no keep-alives of its
+        // own, so only the server's idle timeout can end the connection.
+        let client = iroh_next::Endpoint::builder(Minimal)
+            .relay_mode(RelayMode::Disabled)
+            .transport_config(
+                iroh_next::endpoint::QuicTransportConfig::builder()
+                    .max_idle_timeout(Some(Duration::from_secs(120).try_into()?))
+                    .keep_alive_interval(Duration::from_secs(600))
+                    .build(),
+            )
+            .bind()
+            .await?;
+        let connection = client.connect(server_addr, TEST_ALPN).await?;
+        fedimint_core::runtime::sleep(Duration::from_millis(200)).await;
+        std::thread::sleep(PEER_STALL);
+        drop(connection);
+        client.close().await;
+        Ok(())
+    });
+    let connection = server
+        .accept()
+        .await
+        .context("server endpoint closed")?
+        .accept_with(current_server_config(server_configs))?
+        .await?;
+    let closed = tokio::time::timeout(OBSERVE, connection.closed())
+        .await
+        .ok();
+    if let Some(reason) = &closed {
+        anyhow::ensure!(
+            matches!(reason, iroh_next::endpoint::ConnectionError::TimedOut),
+            "connection ended with {reason:?}, expected an idle timeout"
+        );
+    }
+    Ok(closed.is_none())
+}
+
+/// As [`v1_api_connection_outlives_stalled_client`], on iroh 0.35.
+async fn v035_api_connection_outlives_stalled_client(
+    server: &iroh::Endpoint,
+    server_configs: &[Arc<iroh::endpoint::ServerConfig>; 2],
+    legacy: bool,
+) -> anyhow::Result<bool> {
+    fedimint_core::net::iroh::set_legacy_timeouts(legacy);
+    let server_addr =
+        iroh::NodeAddr::new(server.node_id()).with_direct_addresses([server.bound_sockets().0]);
+    spawn_peer(move || async move {
+        let mut transport = iroh::endpoint::TransportConfig::default();
+        transport.max_idle_timeout(Some(Duration::from_secs(120).try_into()?));
+        transport.keep_alive_interval(None);
+        let client = iroh::Endpoint::builder()
+            .relay_mode(iroh::RelayMode::Disabled)
+            .transport_config(transport)
+            .bind()
+            .await?;
+        let connection = client.connect(server_addr, TEST_ALPN).await?;
+        fedimint_core::runtime::sleep(Duration::from_millis(200)).await;
+        std::thread::sleep(PEER_STALL);
+        drop(connection);
+        client.close().await;
+        Ok(())
+    });
+    let connection = server
+        .accept()
+        .await
+        .context("server endpoint closed")?
+        .accept_with(current_server_config(server_configs))?
+        .await?;
+    let closed = tokio::time::timeout(OBSERVE, connection.closed())
+        .await
+        .ok();
+    if let Some(reason) = &closed {
+        anyhow::ensure!(
+            matches!(reason, iroh::endpoint::ConnectionError::TimedOut),
+            "connection ended with {reason:?}, expected an idle timeout"
+        );
+    }
+    Ok(closed.is_none())
+}
+
+/// The API accepts each connection with the iroh timeouts current at that
+/// moment: flipping the switch on a running process changes the idle timeout
+/// of the connections accepted after the flip.
+#[tokio::test]
+async fn api_accepts_new_connections_with_the_current_iroh_timeouts() -> anyhow::Result<()> {
+    let _switch = crate::config::driven::FEATURES_SWITCH.lock().await;
+    // Built while the switch is on, used with it off and then on again.
+    fedimint_core::net::iroh::set_legacy_timeouts(true);
+    let v1_server = iroh_next::Endpoint::builder(Minimal)
+        .relay_mode(RelayMode::Disabled)
+        .alpns(vec![TEST_ALPN.to_vec()])
+        .transport_config(fedimint_connectors::iroh::iroh_next_transport_config(true))
+        .bind_addr(SocketAddr::from(([127, 0, 0, 1], 0)))?
+        .bind()
+        .await?;
+    let v035_server = iroh::Endpoint::builder()
+        .relay_mode(iroh::RelayMode::Disabled)
+        .alpns(vec![TEST_ALPN.to_vec()])
+        .transport_config(fedimint_core::net::iroh::iroh_transport_config(true))
+        .bind_addr_v4(std::net::SocketAddrV4::new(
+            std::net::Ipv4Addr::LOCALHOST,
+            0,
+        ))
+        .bind()
+        .await?;
+    // Built once, as the API listeners do.
+    let v1_configs =
+        [false, true].map(|legacy| api_server_config_next(&v1_server, TEST_ALPN, legacy));
+    let v035_configs =
+        [false, true].map(|legacy| api_server_config(&v035_server, TEST_ALPN, legacy));
+
+    let (v1_off, v035_off) = tokio::try_join!(
+        v1_api_connection_outlives_stalled_client(&v1_server, &v1_configs, false),
+        v035_api_connection_outlives_stalled_client(&v035_server, &v035_configs, false),
+    )?;
+    assert!(
+        !v1_off,
+        "0.13's 5s idle timeout ends the iroh 1.0 connection"
+    );
+    assert!(
+        !v035_off,
+        "0.13's 5s idle timeout ends the iroh 0.35 connection"
+    );
+
+    let (v1_legacy, v035_legacy) = tokio::try_join!(
+        v1_api_connection_outlives_stalled_client(&v1_server, &v1_configs, true),
+        v035_api_connection_outlives_stalled_client(&v035_server, &v035_configs, true),
+    )?;
+    assert!(
+        v1_legacy,
+        "0.12's 60s idle timeout keeps the iroh 1.0 connection"
+    );
+    assert!(
+        v035_legacy,
+        "0.12's 60s idle timeout keeps the iroh 0.35 connection"
+    );
+
+    fedimint_core::net::iroh::set_legacy_timeouts(false);
+    v1_server.close().await;
+    v035_server.close().await;
     Ok(())
 }

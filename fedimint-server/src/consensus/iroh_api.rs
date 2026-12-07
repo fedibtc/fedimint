@@ -5,8 +5,10 @@ use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::Duration;
 
+use fedimint_connectors::iroh::iroh_next_transport_config;
 use fedimint_core::core::ModuleInstanceId;
-use fedimint_core::module::{ApiEndpoint, ApiError, ApiMethod, IrohApiRequest};
+use fedimint_core::module::{ApiEndpoint, ApiError, ApiMethod, FEDIMINT_API_ALPN, IrohApiRequest};
+use fedimint_core::net::iroh::{iroh_transport_config, legacy_timeouts};
 use fedimint_core::task::TaskGroup;
 use fedimint_core::util::FmtCompact as _;
 use fedimint_logging::LOG_NET_API;
@@ -14,7 +16,7 @@ use fedimint_metrics::prometheus::HistogramTimer;
 use fedimint_server_core::DynServerModule;
 use futures::FutureExt as _;
 use iroh::Endpoint;
-use iroh::endpoint::{Incoming, RecvStream, SendStream, VarInt};
+use iroh::endpoint::{Incoming, RecvStream, SendStream, ServerConfig, VarInt};
 use serde_json::Value;
 use tokio::sync::Semaphore;
 use tracing::{error, warn};
@@ -46,6 +48,8 @@ pub(super) async fn run_iroh_api(
     endpoint: Endpoint,
     task_group: TaskGroup,
 ) {
+    let server_configs =
+        [false, true].map(|legacy| api_server_config(&endpoint, FEDIMINT_API_ALPN, legacy));
     loop {
         match endpoint.accept().await {
             Some(incoming) => {
@@ -56,12 +60,14 @@ pub(super) async fn run_iroh_api(
                     "connection",
                 )
                 .await;
+                let server_config = current_server_config(&server_configs);
                 task_group.spawn_cancellable_silent(
                     "handle-iroh-connection",
                     handle_incoming(
                         api.clone(),
                         task_group.clone(),
                         incoming,
+                        server_config,
                         permit,
                         api.limits.max_requests_per_connection,
                     )
@@ -75,6 +81,37 @@ pub(super) async fn run_iroh_api(
             None => return,
         }
     }
+}
+
+/// Of the configs built by [`api_server_config`] or [`api_server_config_next`]
+/// for `[false, true]`, the one for the current iroh timeouts.
+fn current_server_config<C>(server_configs: &[Arc<C>; 2]) -> Arc<C> {
+    server_configs[usize::from(legacy_timeouts())].clone()
+}
+
+/// The config to accept iroh 0.35 API connections with the timeouts for
+/// `legacy`. The listener builds one for each value once, so connections keep
+/// sharing a TLS config, and picks one per connection, so a runtime switch of
+/// the iroh timeouts reaches every connection accepted after it.
+fn api_server_config(endpoint: &Endpoint, alpn: &[u8], legacy: bool) -> Arc<ServerConfig> {
+    Arc::new(
+        endpoint.create_server_config(vec![alpn.to_vec()], Arc::new(iroh_transport_config(legacy))),
+    )
+}
+
+/// The config to accept iroh 1.0 API connections with, see
+/// [`api_server_config`].
+fn api_server_config_next(
+    endpoint: &iroh_next::Endpoint,
+    alpn: &[u8],
+    legacy: bool,
+) -> Arc<iroh_next::endpoint::ServerConfig> {
+    Arc::new(
+        endpoint
+            .create_server_config_builder(vec![alpn.to_vec()])
+            .set_transport_config(iroh_next_transport_config(legacy))
+            .build(),
+    )
 }
 
 type CoreApi = BTreeMap<String, ApiEndpoint<ConsensusApi>>;
@@ -164,10 +201,11 @@ async fn handle_incoming(
     api: Arc<IrohApiState>,
     task_group: TaskGroup,
     incoming: Incoming,
+    server_config: Arc<ServerConfig>,
     connection_permit: tokio::sync::OwnedSemaphorePermit,
     iroh_api_max_requests_per_connection: usize,
 ) -> anyhow::Result<()> {
-    let connection = incoming.accept()?.await?;
+    let connection = incoming.accept_with(server_config)?.await?;
     handle_iroh_api_connection(
         api,
         task_group,
@@ -489,6 +527,8 @@ pub(super) async fn run_iroh_api_next(
     endpoint: iroh_next::Endpoint,
     task_group: TaskGroup,
 ) {
+    let server_configs =
+        [false, true].map(|legacy| api_server_config_next(&endpoint, FEDIMINT_API_ALPN, legacy));
     loop {
         match endpoint.accept().await {
             Some(incoming) => {
@@ -499,12 +539,14 @@ pub(super) async fn run_iroh_api_next(
                     "connection",
                 )
                 .await;
+                let server_config = current_server_config(&server_configs);
                 task_group.spawn_cancellable_silent(
                     "handle-iroh-next-connection",
                     handle_incoming_next(
                         api.clone(),
                         task_group.clone(),
                         incoming,
+                        server_config,
                         permit,
                         api.limits.max_requests_per_connection,
                     )
@@ -524,10 +566,11 @@ async fn handle_incoming_next(
     api: Arc<IrohApiState>,
     task_group: TaskGroup,
     incoming: iroh_next::endpoint::Incoming,
+    server_config: Arc<iroh_next::endpoint::ServerConfig>,
     connection_permit: tokio::sync::OwnedSemaphorePermit,
     iroh_api_max_requests_per_connection: usize,
 ) -> anyhow::Result<()> {
-    let connection = incoming.accept()?.await?;
+    let connection = incoming.accept_with(server_config)?.await?;
     handle_iroh_api_connection(
         api,
         task_group,

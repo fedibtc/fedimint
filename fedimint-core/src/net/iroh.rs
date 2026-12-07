@@ -24,7 +24,8 @@ const DEFAULT_IROH_RELAYS: [&str; 2] = [
     "https://use1-1.relay.elsirion.fedimint.iroh.link/",
 ];
 
-/// QUIC idle timeout for every iroh endpoint.
+/// QUIC idle timeout for the API and client iroh endpoints. Fedi: guardian
+/// P2P keeps 0.12's 60s instead, see `fedimint-server`'s P2P endpoint.
 ///
 /// With [`IROH_KEEP_ALIVE_INTERVAL`] underneath it, a dead connection surfaces
 /// within ~5s instead of the 30s QUIC default. The negotiated idle timeout is
@@ -33,7 +34,7 @@ const DEFAULT_IROH_RELAYS: [&str; 2] = [
 /// settings stay untouched — iroh tunes those for hole punching.
 const IROH_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// QUIC keep-alive interval for every iroh endpoint, see
+/// QUIC keep-alive interval for the API and client iroh endpoints, see
 /// [`IROH_IDLE_TIMEOUT`].
 const IROH_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -43,31 +44,54 @@ const LEGACY_IROH_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Fedi: the 0.12 keep-alive interval, kept behind [`set_legacy_timeouts`].
 const LEGACY_IROH_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(30);
 
-/// Fedi kill switch for the 0.13 timeouts. Endpoints read it when they are
-/// built, so it is set once at process start, before any endpoint exists.
+/// Fedi kill switch for the 0.13 timeouts. Every new connection on the API
+/// and client endpoints reads it, so it can change at any time; connections
+/// already open keep the timeouts they negotiated until they reconnect.
 static LEGACY_TIMEOUTS: AtomicBool = AtomicBool::new(false);
 
-/// Make endpoints built from now on use 0.12's iroh timeouts.
-pub fn set_legacy_timeouts(legacy: bool) {
-    LEGACY_TIMEOUTS.store(legacy, Ordering::Relaxed);
+/// Make new API and client iroh connections use 0.12's timeouts, or 0.13's
+/// again. Returns the previous value.
+pub fn set_legacy_timeouts(legacy: bool) -> bool {
+    LEGACY_TIMEOUTS.swap(legacy, Ordering::Relaxed)
 }
 
-/// The QUIC idle timeout for a new iroh endpoint.
-pub fn iroh_idle_timeout() -> Duration {
-    if LEGACY_TIMEOUTS.load(Ordering::Relaxed) {
+/// Whether new API and client iroh connections use 0.12's timeouts. Read it
+/// once per connection and derive every timeout from that one value.
+pub fn legacy_timeouts() -> bool {
+    LEGACY_TIMEOUTS.load(Ordering::Relaxed)
+}
+
+/// The QUIC idle timeout for a new API or client iroh connection.
+pub fn iroh_idle_timeout(legacy: bool) -> Duration {
+    if legacy {
         LEGACY_IROH_IDLE_TIMEOUT
     } else {
         IROH_IDLE_TIMEOUT
     }
 }
 
-/// The QUIC keep-alive interval for a new iroh endpoint.
-pub fn iroh_keep_alive_interval() -> Duration {
-    if LEGACY_TIMEOUTS.load(Ordering::Relaxed) {
+/// The QUIC keep-alive interval for a new API or client iroh connection.
+pub fn iroh_keep_alive_interval(legacy: bool) -> Duration {
+    if legacy {
         LEGACY_IROH_KEEP_ALIVE_INTERVAL
     } else {
         IROH_KEEP_ALIVE_INTERVAL
     }
+}
+
+/// The iroh 0.35 QUIC transport config for a new API or client connection,
+/// with [`iroh_idle_timeout`] and [`iroh_keep_alive_interval`] for `legacy`.
+pub fn iroh_transport_config(legacy: bool) -> TransportConfig {
+    let mut transport_config = TransportConfig::default();
+    transport_config.max_idle_timeout(Some(
+        iroh_idle_timeout(legacy)
+            .try_into()
+            .expect("idle timeout fits in IdleTimeout"),
+    ));
+    // Iroh's default builder sets keep_alive_interval to 1s, but since we're
+    // providing a custom TransportConfig we need to set it explicitly.
+    transport_config.keep_alive_interval(Some(iroh_keep_alive_interval(legacy)));
+    transport_config
 }
 
 pub async fn build_iroh_endpoint(
@@ -145,21 +169,11 @@ pub async fn build_iroh_endpoint(
 
     builder = add_n0_discovery(builder);
 
-    let mut transport_config = TransportConfig::default();
-    transport_config.max_idle_timeout(Some(
-        iroh_idle_timeout()
-            .try_into()
-            .expect("idle timeout fits in IdleTimeout"),
-    ));
-    // Iroh's default builder sets keep_alive_interval to 1s, but since we're
-    // providing a custom TransportConfig we need to set it explicitly.
-    transport_config.keep_alive_interval(Some(iroh_keep_alive_interval()));
-
     let builder = builder
         .relay_mode(relay_mode)
         .secret_key(secret_key)
         .alpns(vec![alpn.to_vec()])
-        .transport_config(transport_config);
+        .transport_config(iroh_transport_config(legacy_timeouts()));
 
     let builder = match bind_addr {
         SocketAddr::V4(addr_v4) => builder.bind_addr_v4(addr_v4),

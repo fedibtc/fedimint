@@ -214,35 +214,40 @@ async fn features_flow_only_after_consensus_starts() {
     assert_eq!(read.aleph_idle_round_delay_ms, Some(900));
 }
 
-#[test]
-fn start_features_set_the_iroh_timeouts_and_frames_do_not() {
-    use fedimint_core::net::iroh::{iroh_idle_timeout, iroh_keep_alive_interval};
+#[tokio::test]
+async fn start_features_and_frames_switch_the_iroh_timeouts() {
+    use std::time::Duration;
 
+    use fedimint_core::net::iroh::{iroh_idle_timeout, iroh_keep_alive_interval, legacy_timeouts};
+
+    assert_eq!(iroh_idle_timeout(true), Duration::from_secs(60));
+    assert_eq!(iroh_keep_alive_interval(true), Duration::from_secs(30));
+    assert_eq!(iroh_idle_timeout(false), Duration::from_secs(5));
+    assert_eq!(iroh_keep_alive_interval(false), Duration::from_secs(1));
+
+    let _switch = super::FEATURES_SWITCH.lock().await;
     let legacy: Features =
         serde_json::from_str(r#"{"iroh_legacy_timeouts":true}"#).expect("valid features");
     assert!(!legacy.walletv2_legacy_vote_delay);
 
     legacy.apply_at_start();
-    assert_eq!(iroh_idle_timeout(), std::time::Duration::from_secs(60));
-    assert_eq!(
-        iroh_keep_alive_interval(),
-        std::time::Duration::from_secs(30)
-    );
+    assert!(legacy_timeouts());
 
     Features::default().apply();
-    assert_eq!(iroh_idle_timeout(), std::time::Duration::from_secs(60));
+    assert!(!legacy_timeouts());
+
+    legacy.apply();
+    assert!(legacy_timeouts());
 
     Features::default().apply_at_start();
-    assert_eq!(iroh_idle_timeout(), std::time::Duration::from_secs(5));
-    assert_eq!(
-        iroh_keep_alive_interval(),
-        std::time::Duration::from_secs(1)
-    );
+    assert!(!legacy_timeouts());
 }
 
-#[test]
-fn frames_switch_the_walletv2_vote_delay() {
+#[tokio::test]
+async fn frames_switch_the_walletv2_vote_delay() {
     use fedimint_server_core::walletv2_vote_delay::is_legacy;
+
+    let _switch = super::FEATURES_SWITCH.lock().await;
 
     Features {
         walletv2_legacy_vote_delay: true,
@@ -259,6 +264,7 @@ fn frames_switch_the_walletv2_vote_delay() {
 async fn frames_switch_p2p_sequential_frame_reads() {
     use crate::net::p2p::{SEQUENTIAL_FRAME_READS_SWITCH, set_sequential_frame_reads};
 
+    let _features = super::FEATURES_SWITCH.lock().await;
     let _switch = SEQUENTIAL_FRAME_READS_SWITCH.lock().await;
 
     Features {
