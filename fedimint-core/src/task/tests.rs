@@ -103,8 +103,8 @@ async fn tasks_of_a_group_in_a_span_run_under_it_and_so_do_its_subgroups() {
         .unwrap();
     assert_eq!(explicit, Some("explicit"));
     // A plain group keeps detaching its tasks from the spawner's span.
-    let _entered = tracing::info_span!("spawner").entered();
+    let spawner = tracing::info_span!("spawner").entered();
     assert_eq!(spawn_parent(&TaskGroup::new()).await, None);
-    drop(_entered);
+    drop(spawner);
     tg.shutdown_join_all(None).await.unwrap();
 }

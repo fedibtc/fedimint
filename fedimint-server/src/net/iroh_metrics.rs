@@ -2,7 +2,7 @@
 //!
 //! Each endpoint already counts the UDP payload bytes it sends and receives
 //! on direct IPv4 and IPv6 paths and over its relay. This exports those
-//! counters, read at scrape time, as one counter family per seat process, so
+//! counters, read at scrape time, as one counter family per guardian, so
 //! a guardian's traffic can be split between peer-to-peer consensus and the
 //! client API, and between relayed and direct paths.
 
@@ -11,10 +11,10 @@
 
 use std::sync::{Arc, LazyLock, Mutex};
 
-use fedimint_metrics::REGISTRY;
 use fedimint_metrics::prometheus::core::{Collector, Desc};
 use fedimint_metrics::prometheus::proto::MetricFamily;
-use fedimint_metrics::prometheus::{IntCounterVec, opts};
+use fedimint_metrics::prometheus::{self, IntCounterVec, Registry, opts};
+use fedimint_metrics::{MetricsScope, REGISTRY};
 
 /// Which guardian endpoint moved the bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -122,14 +122,6 @@ impl Collector for IrohEndpointBytes {
     }
 }
 
-static IROH_ENDPOINT_BYTES: LazyLock<Arc<IrohEndpointBytes>> = LazyLock::new(|| {
-    let collector = Arc::new(IrohEndpointBytes::new());
-    REGISTRY
-        .register(Box::new(SharedCollector(collector.clone())))
-        .expect("metric registers once");
-    collector
-});
-
 struct SharedCollector(Arc<IrohEndpointBytes>);
 
 impl Collector for SharedCollector {
@@ -142,22 +134,49 @@ impl Collector for SharedCollector {
     }
 }
 
-fn register(role: IrohEndpointRole, counters: Counters) {
-    IROH_ENDPOINT_BYTES
-        .endpoints
-        .lock()
-        .expect("lock poisoned")
-        .push((role, counters));
+/// The Iroh endpoint byte family of one guardian, or of the process.
+#[derive(Clone)]
+pub struct IrohEndpointMetrics(Arc<IrohEndpointBytes>);
+
+impl std::fmt::Debug for IrohEndpointMetrics {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("IrohEndpointMetrics")
+    }
 }
 
-/// Export the byte counters of an Iroh 0.35 endpoint.
-pub(crate) fn register_iroh_v0_endpoint(role: IrohEndpointRole, endpoint: &iroh::Endpoint) {
-    register(role, Counters::V0(endpoint.metrics().magicsock.clone()));
-}
+static PROCESS_WIDE: LazyLock<IrohEndpointMetrics> =
+    LazyLock::new(|| IrohEndpointMetrics::register(&REGISTRY).expect("metric registers once"));
 
-/// Export the byte counters of an Iroh 1.0 endpoint.
-pub(crate) fn register_iroh_v1_endpoint(role: IrohEndpointRole, endpoint: &iroh_next::Endpoint) {
-    register(role, Counters::V1(endpoint.metrics().socket.clone()));
+impl IrohEndpointMetrics {
+    /// Register the family in `registry`.
+    pub fn register(registry: &Registry) -> prometheus::Result<Self> {
+        let collector = Arc::new(IrohEndpointBytes::new());
+        registry.register(Box::new(SharedCollector(collector.clone())))?;
+        Ok(Self(collector))
+    }
+
+    /// The instance of `scope`.
+    pub fn new(scope: &MetricsScope) -> Self {
+        scope.instance(&PROCESS_WIDE, Self::register)
+    }
+
+    fn add(&self, role: IrohEndpointRole, counters: Counters) {
+        self.0
+            .endpoints
+            .lock()
+            .expect("lock poisoned")
+            .push((role, counters));
+    }
+
+    /// Export the byte counters of an Iroh 0.35 endpoint.
+    pub(crate) fn add_v0(&self, role: IrohEndpointRole, endpoint: &iroh::Endpoint) {
+        self.add(role, Counters::V0(endpoint.metrics().magicsock.clone()));
+    }
+
+    /// Export the byte counters of an Iroh 1.0 endpoint.
+    pub(crate) fn add_v1(&self, role: IrohEndpointRole, endpoint: &iroh_next::Endpoint) {
+        self.add(role, Counters::V1(endpoint.metrics().socket.clone()));
+    }
 }
 
 #[cfg(test)]

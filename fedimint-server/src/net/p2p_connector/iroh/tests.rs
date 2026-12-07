@@ -2,12 +2,14 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 
 use fedimint_core::PeerId;
+use fedimint_metrics::MetricsScope;
 use fedimint_server_core::dashboard_ui::ConnectionType;
 use iroh::{NodeAddr, SecretKey};
 use iroh_next::{RelayUrl, TransportAddr};
 
 use super::endpoint::guardian_pkarr_addr_filter;
 use super::{IP2PConnector, IrohConnector, endpoint_id_stable_to_next, secret_key_stable_to_next};
+use crate::net::iroh_metrics::IrohEndpointMetrics;
 
 #[test]
 fn stable_identity_converts_to_same_iroh_v1_identity() {
@@ -64,11 +66,19 @@ async fn production_connectors_exchange_messages_over_direct_override() -> anyho
         None,
         Vec::new(),
         node_ids.clone(),
+        &IrohEndpointMetrics::new(&MetricsScope::ProcessWide),
     )
     .await?;
     let bind_addr = SocketAddr::from(([127, 0, 0, 1], 0));
-    let connector_b =
-        IrohConnector::new_no_overrides(secret_b, bind_addr, None, Vec::new(), node_ids).await?;
+    let connector_b = IrohConnector::new_no_overrides(
+        secret_b,
+        bind_addr,
+        None,
+        Vec::new(),
+        node_ids,
+        &IrohEndpointMetrics::new(&MetricsScope::ProcessWide),
+    )
+    .await?;
     let bound_sockets = connector_b.endpoint.bound_sockets();
     assert_eq!(bound_sockets.len(), 1);
     assert_eq!(bound_sockets[0].ip(), bind_addr.ip());
@@ -119,6 +129,7 @@ async fn guardian_dial_survives_a_peer_answering_late() -> anyhow::Result<()> {
         None,
         Vec::new(),
         node_ids.clone(),
+        &IrohEndpointMetrics::new(&MetricsScope::ProcessWide),
     )
     .await?;
 
@@ -138,6 +149,7 @@ async fn guardian_dial_survives_a_peer_answering_late() -> anyhow::Result<()> {
                     None,
                     Vec::new(),
                     node_ids,
+                    &IrohEndpointMetrics::new(&MetricsScope::ProcessWide),
                 )
                 .await?;
                 sockets_tx

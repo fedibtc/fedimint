@@ -11,14 +11,14 @@ use std::sync::Arc;
 use std::task;
 use std::task::Poll;
 
-use fedimint_metrics::prometheus::HistogramTimer;
+use fedimint_metrics::prometheus::{HistogramTimer, IntCounterVec};
 use futures::Future;
 use jsonrpsee::MethodResponse;
 use jsonrpsee::server::middleware::rpc::RpcServiceT;
 use jsonrpsee::types::Request;
 use pin_project::pin_project;
 
-use super::{JSONRPC_API_REQUEST_DURATION_SECONDS, JSONRPC_API_REQUEST_RESPONSE_CODE};
+use super::ServerMetrics;
 
 #[pin_project]
 pub struct ResponseFuture<F> {
@@ -26,6 +26,7 @@ pub struct ResponseFuture<F> {
     #[pin]
     fut: F,
     timer: Option<HistogramTimer>,
+    response_codes: IntCounterVec,
 }
 
 impl<F> std::fmt::Debug for ResponseFuture<F> {
@@ -45,7 +46,8 @@ impl<F: Future<Output = MethodResponse>> Future for ResponseFuture<F> {
         {
             timer.observe_duration();
 
-            JSONRPC_API_REQUEST_RESPONSE_CODE
+            projected
+                .response_codes
                 .with_label_values(&[
                     *projected.method,
                     &if let Some(code) = res.as_error_code() {
@@ -72,12 +74,14 @@ const UNKNOWN_METHOD: &str = "unknown";
 #[derive(Clone, Debug)]
 pub struct MetricsLayer {
     methods: Arc<HashSet<&'static str>>,
+    metrics: ServerMetrics,
 }
 
 impl MetricsLayer {
-    pub fn new(methods: impl IntoIterator<Item = &'static str>) -> Self {
+    pub fn new(methods: impl IntoIterator<Item = &'static str>, metrics: ServerMetrics) -> Self {
         Self {
             methods: Arc::new(methods.into_iter().collect()),
+            metrics,
         }
     }
 }
@@ -89,6 +93,7 @@ impl<S> tower::Layer<S> for MetricsLayer {
         MetricsService {
             service,
             methods: self.methods.clone(),
+            metrics: self.metrics.clone(),
         }
     }
 }
@@ -96,6 +101,7 @@ impl<S> tower::Layer<S> for MetricsLayer {
 pub struct MetricsService<S> {
     pub(crate) service: S,
     methods: Arc<HashSet<&'static str>>,
+    metrics: ServerMetrics,
 }
 
 impl<'a, S> RpcServiceT<'a> for MetricsService<S>
@@ -110,7 +116,9 @@ where
             .get(req.method_name())
             .copied()
             .unwrap_or(UNKNOWN_METHOD);
-        let timer = JSONRPC_API_REQUEST_DURATION_SECONDS
+        let timer = self
+            .metrics
+            .jsonrpc_api_request_duration_seconds
             .with_label_values(&[method])
             .start_timer();
 
@@ -118,6 +126,7 @@ where
             method,
             fut: self.service.call(req),
             timer: Some(timer),
+            response_codes: self.metrics.jsonrpc_api_request_response_code.clone(),
         }
     }
 }

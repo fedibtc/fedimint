@@ -700,6 +700,7 @@ async fn run_driven_serves_an_in_process_stream() {
             None,
             vec![],
             None,
+            crate::MetricsScope::new_guardian(),
         ),
     );
 

@@ -22,7 +22,7 @@ use tracing::trace;
 
 use self::endpoint::build_iroh_endpoint;
 use super::IP2PConnector;
-use crate::net::iroh_metrics::{IrohEndpointRole, register_iroh_v1_endpoint};
+use crate::net::iroh_metrics::{IrohEndpointMetrics, IrohEndpointRole};
 use crate::net::p2p_connection::{DynP2PConnection, IP2PConnection as _};
 
 /// Parses the host and port from a url
@@ -62,10 +62,17 @@ impl IrohConnector {
         iroh_dns: Option<SafeUrl>,
         iroh_relays: Vec<SafeUrl>,
         node_ids: BTreeMap<PeerId, NodeId>,
+        metrics: &IrohEndpointMetrics,
     ) -> anyhow::Result<Self> {
-        let mut s =
-            Self::new_no_overrides(secret_key, p2p_bind_addr, iroh_dns, iroh_relays, node_ids)
-                .await?;
+        let mut s = Self::new_no_overrides(
+            secret_key,
+            p2p_bind_addr,
+            iroh_dns,
+            iroh_relays,
+            node_ids,
+            metrics,
+        )
+        .await?;
 
         // Overrides are `<endpoint-id>=<socket-addr>` pairs. Iroh 1.0 no longer
         // ships the `NodeTicket` format, so build the `EndpointAddr` from its
@@ -88,6 +95,7 @@ impl IrohConnector {
         iroh_dns: Option<SafeUrl>,
         iroh_relays: Vec<SafeUrl>,
         node_ids: BTreeMap<PeerId, NodeId>,
+        metrics: &IrohEndpointMetrics,
     ) -> anyhow::Result<Self> {
         let secret_key = secret_key_stable_to_next(&secret_key);
         let endpoint_ids = node_ids
@@ -113,7 +121,7 @@ impl IrohConnector {
             FEDIMINT_P2P_ALPN,
         )
         .await?;
-        register_iroh_v1_endpoint(IrohEndpointRole::P2p, &endpoint);
+        metrics.add_v1(IrohEndpointRole::P2p, &endpoint);
 
         Ok(Self {
             endpoint_ids: endpoint_ids
