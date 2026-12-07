@@ -27,7 +27,7 @@ use crate::metrics::{
     IROH_API_CONNECTION_DURATION_SECONDS, IROH_API_CONNECTION_IDLE_TIMEOUT_TOTAL,
     IROH_API_CONNECTIONS_ACTIVE, IROH_API_REQUEST_DURATION_SECONDS, IROH_API_REQUEST_RESPONSE_CODE,
 };
-use crate::net::api::{HasApiContext, with_api_endpoint_timeout};
+use crate::net::api::{API_MAX_REQUEST_BYTES, HasApiContext, with_api_endpoint_timeout};
 
 /// How long an Iroh API connection may stay idle before the server closes it.
 const IROH_API_CONNECTION_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
@@ -314,8 +314,8 @@ enum VersionedRecvStream {
 impl VersionedRecvStream {
     async fn read_request(&mut self) -> anyhow::Result<Vec<u8>> {
         Ok(match self {
-            Self::Legacy(recv) => recv.read_to_end(100_000).await?,
-            Self::Next(recv) => recv.read_to_end(100_000).await?,
+            Self::Legacy(recv) => recv.read_to_end(API_MAX_REQUEST_BYTES as usize).await?,
+            Self::Next(recv) => recv.read_to_end(API_MAX_REQUEST_BYTES as usize).await?,
         })
     }
 }

@@ -83,6 +83,11 @@ impl ApiSecrets {
 /// handler.
 pub(crate) const API_ENDPOINT_TIMEOUT: Duration = Duration::from_mins(1);
 
+/// The largest API request the guardian reads, in bytes, on every API
+/// transport. 10 MiB, jsonrpsee's default: a `fedi-social` recovery request
+/// carries the member's verification video hex-encoded.
+pub(crate) const API_MAX_REQUEST_BYTES: u32 = 10 * 1024 * 1024;
+
 /// Apply the same endpoint deadline and timeout error across API transports.
 pub(crate) async fn with_api_endpoint_timeout<T>(
     handler: impl Future<Output = Result<T, ApiError>>,
@@ -118,6 +123,7 @@ pub async fn spawn<T>(
 
     ServerBuilder::new()
         .max_connections(max_connections)
+        .max_request_body_size(API_MAX_REQUEST_BYTES)
         .enable_ws_ping(PingConfig::new().ping_interval(Duration::from_secs(10)))
         .set_rpc_middleware(
             RpcServiceBuilder::new()

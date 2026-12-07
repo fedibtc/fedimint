@@ -586,3 +586,128 @@ async fn api_accepts_new_connections_with_the_current_iroh_timeouts() -> anyhow:
     v035_server.close().await;
     Ok(())
 }
+
+/// Bytes of a request of `len` bytes that the server reads over iroh 1.0, or
+/// the error it gives up with.
+async fn v1_read_request_of(len: usize) -> anyhow::Result<anyhow::Result<usize>> {
+    let server = iroh_next::Endpoint::builder(Minimal)
+        .relay_mode(RelayMode::Disabled)
+        .alpns(vec![TEST_ALPN.to_vec()])
+        .bind_addr(SocketAddr::from(([127, 0, 0, 1], 0)))?
+        .bind()
+        .await?;
+    let client = iroh_next::Endpoint::builder(Minimal)
+        .relay_mode(RelayMode::Disabled)
+        .bind()
+        .await?;
+    let server_addr = EndpointAddr::from_parts(
+        server.id(),
+        server.bound_sockets().into_iter().map(TransportAddr::Ip),
+    );
+    let (read_tx, read_rx) = tokio::sync::oneshot::channel();
+    let server_side = async {
+        let connection = server
+            .accept()
+            .await
+            .context("server endpoint closed")?
+            .accept()?
+            .await?;
+        let (_send, mut recv) = VersionedIrohConnection::Next(connection)
+            .accept_bi()
+            .await?;
+        let read = recv.read_request().await.map(|request| request.len());
+        read_tx.send(()).expect("client is still running");
+        anyhow::Ok(read)
+    };
+    let client_side = async {
+        let connection = client.connect(server_addr, TEST_ALPN).await?;
+        let (mut send, _recv) = connection.open_bi().await?;
+        // The server stops reading an oversized request, which fails the
+        // rest of this write; only the server's verdict matters.
+        let _ = send.write_all(&vec![b'a'; len]).await;
+        let _ = send.finish();
+        // Keep the connection open until the server has read.
+        let _ = read_rx.await;
+        anyhow::Ok(())
+    };
+    let (read, ()) = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::try_join!(server_side, client_side)
+    })
+    .await
+    .context("iroh 1.0 request test timed out")??;
+    client.close().await;
+    server.close().await;
+    Ok(read)
+}
+
+/// As [`v1_read_request_of`], on iroh 0.35.
+async fn v035_read_request_of(len: usize) -> anyhow::Result<anyhow::Result<usize>> {
+    let server = iroh::Endpoint::builder()
+        .relay_mode(iroh::RelayMode::Disabled)
+        .alpns(vec![TEST_ALPN.to_vec()])
+        .bind_addr_v4(std::net::SocketAddrV4::new(
+            std::net::Ipv4Addr::LOCALHOST,
+            0,
+        ))
+        .bind()
+        .await?;
+    let client = iroh::Endpoint::builder()
+        .relay_mode(iroh::RelayMode::Disabled)
+        .bind()
+        .await?;
+    let server_addr =
+        iroh::NodeAddr::new(server.node_id()).with_direct_addresses([server.bound_sockets().0]);
+    let (read_tx, read_rx) = tokio::sync::oneshot::channel();
+    let server_side = async {
+        let connection = server
+            .accept()
+            .await
+            .context("server endpoint closed")?
+            .accept()?
+            .await?;
+        let (_send, mut recv) = VersionedIrohConnection::Legacy(connection)
+            .accept_bi()
+            .await?;
+        let read = recv.read_request().await.map(|request| request.len());
+        read_tx.send(()).expect("client is still running");
+        anyhow::Ok(read)
+    };
+    let client_side = async {
+        let connection = client.connect(server_addr, TEST_ALPN).await?;
+        let (mut send, _recv) = connection.open_bi().await?;
+        let _ = send.write_all(&vec![b'a'; len]).await;
+        let _ = send.finish();
+        let _ = read_rx.await;
+        anyhow::Ok(())
+    };
+    let (read, ()) = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::try_join!(server_side, client_side)
+    })
+    .await
+    .context("iroh 0.35 request test timed out")??;
+    client.close().await;
+    server.close().await;
+    Ok(read)
+}
+
+/// The Iroh API reads a request up to the websocket API's 10 MiB limit, on
+/// both iroh versions, and refuses one byte more. A `fedi-social` recovery
+/// request carries its verification video and runs far past the 100 kB this
+/// limit used to be.
+#[tokio::test]
+async fn iroh_api_reads_requests_up_to_the_api_limit() -> anyhow::Result<()> {
+    const TEN_MIB: usize = 10 * 1024 * 1024;
+
+    assert_eq!(v1_read_request_of(TEN_MIB).await?.ok(), Some(TEN_MIB));
+    assert_eq!(v035_read_request_of(TEN_MIB).await?.ok(), Some(TEN_MIB));
+
+    assert!(
+        v1_read_request_of(TEN_MIB + 1).await?.is_err(),
+        "iroh 1.0 reads a request past the limit"
+    );
+    assert!(
+        v035_read_request_of(TEN_MIB + 1).await?.is_err(),
+        "iroh 0.35 reads a request past the limit"
+    );
+    Ok(())
+}
