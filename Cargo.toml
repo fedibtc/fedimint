@@ -429,7 +429,8 @@ lto = "thin"
 # unanswered disco ping), and for the rtt actor keeping closed connections. It
 # also adds a public `Endpoint::create_server_config`, so the API can accept a
 # connection with the current iroh timeouts. `iroh-base` and `iroh-relay` come
-# from the same checkout because git `iroh-fedimint` uses them by path.
-iroh-base = { git = "https://github.com/fedibtc/iroh", rev = "7230eeb61eda248aecb9250b3a0bd81849ce527d" }
-iroh-fedimint = { git = "https://github.com/fedibtc/iroh", rev = "7230eeb61eda248aecb9250b3a0bd81849ce527d" }
-iroh-relay = { git = "https://github.com/fedibtc/iroh", rev = "7230eeb61eda248aecb9250b3a0bd81849ce527d" }
+# from the same checkout because git `iroh-fedimint` uses them by path. The
+# revision adds the post-quantum hybrid key exchange (fedibtc/iroh#8).
+iroh-base = { git = "https://github.com/fedibtc/iroh", rev = "66320eac5d0c4d4f66b03d5e8d980b2971115341" }
+iroh-fedimint = { git = "https://github.com/fedibtc/iroh", rev = "66320eac5d0c4d4f66b03d5e8d980b2971115341" }
+iroh-relay = { git = "https://github.com/fedibtc/iroh", rev = "66320eac5d0c4d4f66b03d5e8d980b2971115341" }
