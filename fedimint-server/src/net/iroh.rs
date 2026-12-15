@@ -1,7 +1,9 @@
 use std::net::SocketAddr;
+use std::sync::Arc;
 
 use anyhow::Context as _;
 use fedimint_connectors::iroh::default_iroh_v1_relay_mode;
+use fedimint_connectors::iroh_metrics::{IrohEndpointMetrics, IrohEndpointRole};
 use fedimint_core::envs::{
     FM_IROH_DHT_ENABLE_ENV, FM_IROH_N0_DISCOVERY_ENABLE_ENV, FM_IROH_PKARR_PUBLISHER_ENABLE_ENV,
     FM_IROH_PKARR_RESOLVER_ENABLE_ENV, FM_IROH_RELAYS_ENABLE_ENV, is_env_var_set,
@@ -12,7 +14,7 @@ use fedimint_core::util::SafeUrl;
 use fedimint_derive_secret::{ChildId, DerivableSecret};
 use fedimint_logging::LOG_NET_IROH;
 use iroh_next::address_lookup::{DnsAddressLookup, PkarrPublisher, PkarrResolver};
-use iroh_next::endpoint::presets::Minimal;
+use iroh_next::endpoint::presets::Empty;
 use iroh_next::{Endpoint, RelayMode};
 use tracing::{debug, info, warn};
 
@@ -32,6 +34,7 @@ pub(crate) async fn build_iroh_v1_endpoint(
     bind_addr: SocketAddr,
     iroh_dns: Option<SafeUrl>,
     alpn: &[u8],
+    metrics: &IrohEndpointMetrics,
 ) -> anyhow::Result<Endpoint> {
     let relay_mode = if is_env_var_set_opt(FM_IROH_RELAYS_ENABLE_ENV).unwrap_or(true) {
         default_iroh_v1_relay_mode()
@@ -40,7 +43,8 @@ pub(crate) async fn build_iroh_v1_endpoint(
         RelayMode::Disabled
     };
 
-    let mut builder = Endpoint::builder(Minimal);
+    let mut builder = Endpoint::builder(Empty)
+        .crypto_provider(Arc::new(fedimint_core::rustls::crypto_provider()));
 
     if let Some(iroh_dns) = iroh_dns.map(SafeUrl::to_unsafe) {
         if is_env_var_set_opt(FM_IROH_PKARR_PUBLISHER_ENABLE_ENV).unwrap_or(true) {
@@ -76,6 +80,8 @@ pub(crate) async fn build_iroh_v1_endpoint(
         warn!(target: LOG_NET_IROH, "Iroh 1.0 n0 discovery is disabled");
     }
 
+    builder = builder.dns_resolver(metrics.dns_resolver(IrohEndpointRole::Api));
+
     let endpoint = Box::pin(
         builder
             .relay_mode(relay_mode)
@@ -99,6 +105,7 @@ pub(crate) async fn build_iroh_v1_endpoint(
         endpoint_id_pkarr = %z32::encode(endpoint.id().as_bytes()),
         "Iroh 1.0 API server endpoint"
     );
+    metrics.add_v1(IrohEndpointRole::Api, &endpoint);
 
     Ok(endpoint)
 }

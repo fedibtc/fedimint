@@ -50,6 +50,8 @@ struct FakeBitcoinTestInner {
     /// How long every mempool transaction fetch takes, to model a scan that
     /// outlasts a guardian's time budget.
     mempool_tx_fetch_delay: Duration,
+    /// How many times guardians have listed the mempool.
+    mempool_listings: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -74,6 +76,7 @@ impl FakeBitcoinTest {
             txid_to_block_height: BTreeMap::new(),
             fail_mempool_tx_fetches: false,
             mempool_tx_fetch_delay: Duration::ZERO,
+            mempool_listings: 0,
         };
         let res = FakeBitcoinTest {
             inner: std::sync::RwLock::new(inner).into(),
@@ -336,6 +339,10 @@ impl BitcoinTest for FakeBitcoinTest {
             .expect("RwLock poisoned")
             .mempool_tx_fetch_delay = delay;
     }
+
+    fn mempool_listings(&self) -> u64 {
+        self.inner.read().expect("RwLock poisoned").mempool_listings
+    }
 }
 
 #[async_trait]
@@ -438,10 +445,12 @@ impl IServerBitcoinRpc for FakeBitcoinTest {
     /// Esplora-backed guardians return `None` here instead, so tests that need
     /// to cover the no-visibility path cannot use this fixture.
     async fn get_mempool_txids(&self) -> Result<Option<Vec<bitcoin::Txid>>> {
+        let mut inner = self.inner.write().unwrap();
+
+        inner.mempool_listings += 1;
+
         Ok(Some(
-            self.inner
-                .read()
-                .unwrap()
+            inner
                 .pending
                 .iter()
                 .map(bitcoin::Transaction::compute_txid)

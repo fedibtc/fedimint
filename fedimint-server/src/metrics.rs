@@ -22,7 +22,7 @@ use fedimint_metrics::{
 use futures::StreamExt as _;
 
 use crate::consensus::api::backup_statistics_static;
-use crate::net::iroh_metrics::IrohEndpointMetrics;
+use fedimint_connectors::iroh_metrics::IrohEndpointMetrics;
 
 const BACKUP_STATS_REFRESH_INTERVAL: Duration = Duration::from_mins(1);
 

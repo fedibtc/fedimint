@@ -9,7 +9,7 @@ use iroh_next::{RelayUrl, TransportAddr};
 
 use super::endpoint::guardian_pkarr_addr_filter;
 use super::{IP2PConnector, IrohConnector, endpoint_id_stable_to_next, secret_key_stable_to_next};
-use crate::net::iroh_metrics::IrohEndpointMetrics;
+use fedimint_connectors::iroh_metrics::IrohEndpointMetrics;
 
 #[test]
 fn stable_identity_converts_to_same_iroh_v1_identity() {

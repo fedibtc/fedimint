@@ -96,4 +96,15 @@ pub trait BitcoinTest {
              guard this test with `Fixtures::is_real_test`"
         );
     }
+
+    /// How many times guardians have listed the mempool so far.
+    ///
+    /// Only the mock backend counts this, so a test that calls it must skip
+    /// itself on real daemons via `Fixtures::is_real_test`.
+    fn mempool_listings(&self) -> u64 {
+        panic!(
+            "Only the mock bitcoin backend counts mempool listings; \
+             guard this test with `Fixtures::is_real_test`"
+        );
+    }
 }

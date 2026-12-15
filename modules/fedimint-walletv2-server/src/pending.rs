@@ -3,7 +3,7 @@
 //! served to clients so they can render peg-in progress.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use bitcoin::hashes::sha256;
@@ -136,6 +136,10 @@ fn mempool_scan_budget() -> Duration {
         Duration::from_secs(5)
     }
 }
+
+/// How long after a client last asked for pending receives a guardian keeps
+/// scanning its mempool; see [`spawn_pending_receive_scanner`].
+pub(crate) const MEMPOOL_DEMAND_WINDOW: Duration = Duration::from_mins(10);
 
 /// How one pass over the guardian's mempool ended.
 ///
@@ -336,10 +340,18 @@ async fn scan_pending_receives(
 /// different tip, so nothing derived here may ever influence consensus
 /// state. It exists only so clients can render peg-in progress rather than
 /// showing nothing for the hour it takes a deposit to become claimable.
+///
+/// The mempool is only scanned while a client has asked for pending receives
+/// within [`MEMPOOL_DEMAND_WINDOW`], which `demand` holds the time of. Listing
+/// the mempool costs about 66 bytes per transaction in it on every monitor
+/// update, on mainnet hundreds of megabytes an hour, which a guardian whose
+/// bitcoind is remote pays in network traffic. A request after a quiet period
+/// wakes the scanner, so its mempool view follows within one pass.
 pub(crate) fn spawn_pending_receive_scanner(
     btc_rpc: ServerBitcoinRpcMonitor,
     pks_hash: sha256::Hash,
     sender: watch::Sender<PendingOutputs>,
+    mut demand: watch::Receiver<Option<Instant>>,
     task_group: &TaskGroup,
 ) {
     // Read once rather than per scan: it selects how this guardian behaves
@@ -359,7 +371,12 @@ pub(crate) fn spawn_pending_receive_scanner(
         let mut status = btc_rpc.subscribe_status();
 
         loop {
-            let scan = scan_pending_receives(&btc_rpc, &pks_hash, mempool_budget, &mut cache).await;
+            let wanted = demand
+                .borrow_and_update()
+                .is_some_and(|asked| asked.elapsed() < MEMPOOL_DEMAND_WINDOW);
+            let budget = mempool_budget.filter(|_| wanted);
+
+            let scan = scan_pending_receives(&btc_rpc, &pks_hash, budget, &mut cache).await;
 
             let out_of_budget = match scan {
                 Ok((pending, mempool)) => {
@@ -399,7 +416,18 @@ pub(crate) fn spawn_pending_receive_scanner(
                 continue;
             }
 
-            if status.changed().await.is_err() {
+            // Without demand, a client's request starts a mempool scan right
+            // away rather than at the next monitor update.
+            let changed = if wanted || budget == mempool_budget {
+                status.changed().await
+            } else {
+                tokio::select! {
+                    changed = status.changed() => changed,
+                    changed = demand.changed() => changed,
+                }
+            };
+
+            if changed.is_err() {
                 break;
             }
         }

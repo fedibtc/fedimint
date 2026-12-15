@@ -20,6 +20,7 @@ use async_channel::Sender;
 use db::{ServerDbMigrationContext, get_global_database_migrations};
 use fedimint_api_client::api::DynGlobalApi;
 use fedimint_connectors::ConnectorRegistry;
+use fedimint_connectors::iroh_metrics::{IrohEndpointMetrics, IrohEndpointRole};
 use fedimint_core::NumPeers;
 use fedimint_core::config::P2PMessage;
 use fedimint_core::core::{ModuleInstanceId, ModuleKind};
@@ -56,7 +57,6 @@ use crate::net::api::guardian_metadata::{
     prepare_guardian_metadata_service, reconcile_guardian_metadata, start_guardian_metadata_service,
 };
 use crate::net::iroh::{build_iroh_v1_endpoint, derive_iroh_v1_api_secret_key};
-use crate::net::iroh_metrics::{IrohEndpointMetrics, IrohEndpointRole};
 use crate::net::p2p::P2PStatusReceivers;
 use crate::{DashboardUiRouter, IrohNextApiSettings, net, update_server_info_version_dbtx};
 
@@ -186,8 +186,7 @@ async fn prepare_iroh_api_endpoints(
     let next = if let Some(bind) = next_bind {
         let next_api_sk = derive_iroh_v1_api_secret_key(&cfg.private.broadcast_secret_key);
         let endpoint =
-            build_iroh_v1_endpoint(next_api_sk, bind, iroh_dns, FEDIMINT_API_ALPN).await?;
-        metrics.add_v1(IrohEndpointRole::Api, &endpoint);
+            build_iroh_v1_endpoint(next_api_sk, bind, iroh_dns, FEDIMINT_API_ALPN, metrics).await?;
         Some(endpoint)
     } else {
         None

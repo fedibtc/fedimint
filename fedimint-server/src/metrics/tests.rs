@@ -1,7 +1,7 @@
 use fedimint_metrics::{MetricsScope, encode};
 
 use super::GuardianMetrics;
-use crate::net::iroh_metrics::IrohEndpointMetrics;
+use fedimint_connectors::iroh_metrics::IrohEndpointMetrics;
 
 /// Two guardians in one process keep their metrics apart: each registers
 /// every family in its own registry, and a count one records is not in the
