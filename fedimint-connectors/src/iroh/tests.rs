@@ -171,7 +171,7 @@ async fn client_endpoints_refuse_incoming_connections() {
     const REFUSAL: Duration = Duration::from_secs(5);
 
     let (path_change, _) = tokio::sync::watch::channel(0);
-    let connector = IrohConnector::new_no_overrides(None, false, Arc::new(path_change))
+    let connector = IrohConnector::new_no_overrides(None, false, true, Arc::new(path_change))
         .await
         .expect("connector binds");
     let loopback = |addr: SocketAddr| SocketAddr::from((Ipv4Addr::LOCALHOST, addr.port()));
@@ -440,7 +440,7 @@ async fn iroh_next_client_offers_post_quantum_key_exchange() {
     let (classical, classical_task) = server(None).await;
 
     let connector =
-        IrohConnector::new_no_overrides(None, false, Arc::new(tokio::sync::watch::channel(0).0))
+        IrohConnector::new_no_overrides(None, false, true, Arc::new(tokio::sync::watch::channel(0).0))
             .await
             .expect("client endpoints bind");
     for server in [&ml_kem_only, &classical] {
@@ -462,4 +462,25 @@ async fn iroh_next_client_offers_post_quantum_key_exchange() {
     }
     ml_kem_task.await.expect("server task ends");
     classical_task.await.expect("server task ends");
+}
+
+/// Turning direct connections off leaves the iroh 1.x endpoint without IP
+/// sockets, so it can only send through relays. Leaving them on keeps them.
+#[tokio::test]
+async fn disabling_p2p_binds_no_ip_sockets_on_the_next_endpoint() {
+    for direct in [true, false] {
+        let connector = super::IrohConnector::new_no_overrides(
+            None,
+            false,
+            direct,
+            std::sync::Arc::new(tokio::sync::watch::channel(0).0),
+        )
+        .await
+        .expect("endpoints bind");
+        assert_eq!(
+            !connector.next.bound_sockets().is_empty(),
+            direct,
+            "direct = {direct}"
+        );
+    }
 }
