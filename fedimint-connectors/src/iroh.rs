@@ -815,6 +815,7 @@ async fn connect_with_fallback<T>(
 ) -> ServerResult<T> {
     let primary = primary.fuse();
     let fallback = fallback.fuse();
+    let staggered = !delay.is_zero();
     let delay = fedimint_core::runtime::sleep(delay).fuse();
     futures::pin_mut!(primary, fallback, delay);
 
@@ -826,16 +827,18 @@ async fn connect_with_fallback<T>(
                 debug!(
                     target: LOG_NET_IROH,
                     err = %err.fmt_compact(),
-                    "Iroh 1.0 dial failed, dialing the Iroh 0.35 identity"
+                    "First Iroh dial failed, starting the other"
                 );
                 Some(err)
             }
         },
         () = delay => {
-            debug!(
-                target: LOG_NET_IROH,
-                "Iroh 1.0 dial still pending, also dialing the Iroh 0.35 identity"
-            );
+            if staggered {
+                debug!(
+                    target: LOG_NET_IROH,
+                    "Iroh 1.0 dial still pending, also dialing the Iroh 0.35 identity"
+                );
+            }
             None
         },
     };
