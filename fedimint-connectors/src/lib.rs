@@ -1223,7 +1223,7 @@ mod pool_tests {
                 let pool = pool.clone();
                 let url = url.clone();
                 let stop = stop.clone();
-                tokio::spawn(async move {
+                fedimint_core::runtime::spawn("test pool user", async move {
                     while !stop.load(Ordering::Relaxed) {
                         pool.get_or_create_connection(&url, None, create)
                             .await
@@ -1236,8 +1236,13 @@ mod pool_tests {
         let waker = futures::task::noop_waker();
         let mut cx = Context::from_waker(&waker);
         let mut unpolled = Vec::new();
-        let started = std::time::Instant::now();
-        while unpolled.is_empty() && started.elapsed() < Duration::from_secs(2) {
+        let started = fedimint_core::time::now();
+        while unpolled.is_empty()
+            && fedimint_core::time::now()
+                .duration_since(started)
+                .unwrap_or_default()
+                < Duration::from_secs(2)
+        {
             let mut request = Box::pin(pool.get_or_create_connection(&urls[0], None, create));
             if request.as_mut().poll(&mut cx).is_pending() {
                 unpolled.push(request);
