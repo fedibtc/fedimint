@@ -57,9 +57,16 @@ endpoints homed on two names of the same server collide there as duplicate
 endpoint ids.
 
 Guardian metadata advertises the new identity in an optional field ignored by
-older clients. Capable clients use the advertised identity without falling back
-to the original identity. A client that learns the metadata while already
-running applies it when reopened.
+older clients. Capable clients dial the advertised identity first. If it has not
+connected within 5 seconds, or fails sooner, they also dial the guardian's
+original identity over Iroh 0.35 and use whichever connects first. The client
+keeps the original identity in the `fallback` query parameter of the in-memory
+`iroh://<endpoint-id>/v1` URL; URLs are encoded without their query, so invite
+codes and stored configs never carry it. A client that learns the metadata
+while already running applies it when reopened.
+
+URLs without the `/v1` marker are still dialed over both stacks at once, so a
+guardian that serves Iroh 1.0 under its plain API identity is reached too.
 
 This rollout is forward-only. Once a guardian advertises its Iroh 1.0 API
 identity, that listener must remain enabled and reachable. Disabling it or

@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::SocketAddr;
-use std::pin::Pin;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -128,8 +127,8 @@ use fedimint_core::task::spawn;
 use fedimint_core::util::{FmtCompact as _, SafeUrl};
 use fedimint_core::{apply, async_trait_maybe_send};
 use fedimint_logging::LOG_NET_IROH;
-use futures::Future;
-use futures::stream::{FuturesUnordered, StreamExt};
+use futures::stream::StreamExt;
+use futures::{Future, FutureExt as _};
 use iroh::discovery::pkarr::PkarrResolver;
 use iroh::endpoint::Connection;
 use iroh::{Endpoint, NodeAddr, NodeId, PublicKey};
@@ -436,85 +435,61 @@ impl crate::Connector for IrohConnector {
                 "Iroh api secrets currently not supported".into(),
             ));
         }
-        let node_id =
-            Self::node_id_from_url(url).map_err(|source| ServerError::InvalidPeerUrl {
+        let route =
+            crate::IrohRoute::from_url(url).map_err(|source| ServerError::InvalidPeerUrl {
                 source: Box::new(source),
                 url: url.to_owned(),
             })?;
-        let next_only = crate::is_iroh_next_endpoint_url(url).map_err(|source| {
-            ServerError::InvalidPeerUrl {
-                source: Box::new(source),
-                url: url.to_owned(),
-            }
-        })?;
-        let mut futures = FuturesUnordered::<
-            Pin<
-                Box<
-                    dyn Future<Output = (ServerResult<DynGuaridianConnection>, &'static str)>
-                        + Send,
-                >,
-            >,
-        >::new();
-        let connection_override = self.connection_overrides.get(&node_id).cloned();
 
-        // Advertised Iroh 1.0 identities carry an internal `/v1` marker so we
-        // avoid attempting the incompatible 0.35 stack for safety and efficiency.
-        if next_only {
-            return self
-                .make_new_connection_next(&self.next, node_id, connection_override)
-                .await
-                .map(super::IGuardianConnection::into_dyn);
-        }
-
-        let self_clone = self.clone();
-        futures.push(Box::pin({
-            let connection_override = connection_override.clone();
-            async move {
-                (
-                    self_clone
-                        .make_new_connection_stable(node_id, connection_override)
+        match route {
+            // A plain URL is raced over both stacks: guardians that serve
+            // Iroh 1.0 under their plain API identity are reached over 1.0,
+            // all others over 0.35.
+            crate::IrohRoute::Stable(node_id) => {
+                let node_id = stable_node_id(node_id);
+                let connection_override = self.connection_overrides.get(&node_id).cloned();
+                let stable = {
+                    let connection_override = connection_override.clone();
+                    async move {
+                        self.make_new_connection_stable(node_id, connection_override)
+                            .await
+                            .map(super::IGuardianConnection::into_dyn)
+                    }
+                };
+                let next = async move {
+                    self.make_new_connection_next(&self.next, node_id, connection_override)
                         .await
-                        .map(super::IGuardianConnection::into_dyn),
-                    "stable",
-                )
+                        .map(super::IGuardianConnection::into_dyn)
+                };
+                connect_with_fallback(stable, next, Duration::ZERO).await
             }
-        }));
-
-        let self_clone = self.clone();
-        let endpoint_next = self.next.clone();
-        futures.push(Box::pin(async move {
-            (
-                self_clone
-                    .make_new_connection_next(&endpoint_next, node_id, connection_override)
-                    .await
-                    .map(super::IGuardianConnection::into_dyn),
-                "next",
-            )
-        }));
-
-        // Remember last error, so we have something to return if
-        // neither connection works.
-        let mut prev_err = None;
-
-        // Loop until first success, or running out of connections.
-        while let Some((result, iroh_stack)) = futures.next().await {
-            match result {
-                Ok(connection) => return Ok(connection),
-                Err(err) => {
-                    warn!(
-                        target: LOG_NET_IROH,
-                        err = %err.fmt_compact(),
-                        %iroh_stack,
-                        "Join error in iroh connection task"
-                    );
-                    prev_err = Some(err);
-                }
+            crate::IrohRoute::Next { endpoint, fallback } => {
+                let endpoint = stable_node_id(endpoint);
+                let next = {
+                    let connection_override = self.connection_overrides.get(&endpoint).cloned();
+                    async move {
+                        self.make_new_connection_next(&self.next, endpoint, connection_override)
+                            .await
+                            .map(super::IGuardianConnection::into_dyn)
+                    }
+                };
+                let Some(fallback) = fallback
+                    .map(stable_node_id)
+                    .filter(|fallback| *fallback != endpoint)
+                else {
+                    return next.await;
+                };
+                let stable = {
+                    let connection_override = self.connection_overrides.get(&fallback).cloned();
+                    async move {
+                        self.make_new_connection_stable(fallback, connection_override)
+                            .await
+                            .map(super::IGuardianConnection::into_dyn)
+                    }
+                };
+                connect_with_fallback(next, stable, crate::IROH_NEXT_FALLBACK_DELAY).await
             }
         }
-
-        Err(prev_err.unwrap_or_else(|| {
-            ServerError::ServerError("Both iroh connection attempts failed".to_string())
-        }))
     }
 
     async fn connect_gateway(&self, url: &SafeUrl) -> Result<DynGatewayConnection, ConnectorError> {
@@ -541,18 +516,26 @@ impl crate::Connector for IrohConnector {
     }
 
     fn connectivity(&self, url: &SafeUrl) -> Connectivity {
-        let Ok(node_id) = Self::node_id_from_url(url) else {
+        let Ok(route) = crate::IrohRoute::from_url(url) else {
             return Connectivity::Unknown;
+        };
+        let node_id = match route {
+            crate::IrohRoute::Stable(id) | crate::IrohRoute::Next { endpoint: id, .. } => {
+                stable_node_id(id)
+            }
         };
 
         // The next stack is consulted first: a peer reached over an advertised
         // Iroh 1.0 endpoint never has a stable connection to report, and when
-        // both stacks were raced the next connection is the live one. Falling
-        // through to the stable endpoint in that case would report
-        // `Unknown`, which callers render as a disconnected peer.
+        // both stacks were raced the next connection is the live one. The
+        // stable stack is then asked under the guardian's Iroh 0.35 identity,
+        // which for an advertised endpoint is its fallback.
         if let Some(connectivity) = self.connectivity_next(node_id) {
             return connectivity;
         }
+        let Some(node_id) = route.stable_id().map(stable_node_id) else {
+            return Connectivity::Unknown;
+        };
 
         let Ok(watcher) = self.stable.conn_type(node_id) else {
             return Connectivity::Unknown;
@@ -570,11 +553,16 @@ impl crate::Connector for IrohConnector {
         url: &SafeUrl,
         path_timeout: Duration,
     ) -> ServerResult<Option<IrohPeerInfo>> {
-        let node_id =
-            Self::node_id_from_url(url).map_err(|source| ServerError::InvalidPeerUrl {
+        let route =
+            crate::IrohRoute::from_url(url).map_err(|source| ServerError::InvalidPeerUrl {
                 source: Box::new(source),
                 url: url.to_owned(),
             })?;
+        // Path details come from the stable stack, so they are only known for
+        // a guardian's Iroh 0.35 identity.
+        let Some(node_id) = route.stable_id().map(stable_node_id) else {
+            return Ok(None);
+        };
         let connection_override = self.connection_overrides.get(&node_id).cloned();
         let _connection = self
             .make_new_connection_stable(node_id, connection_override)
@@ -877,6 +865,75 @@ fn connectivity_from_iroh_conn_type(conn_type: &iroh::endpoint::ConnectionType) 
         iroh::endpoint::ConnectionType::Mixed(..) => Connectivity::Mixed,
         iroh::endpoint::ConnectionType::None => Connectivity::Unknown,
     }
+}
+
+/// The Iroh 0.35 spelling of an Iroh node id.
+fn stable_node_id(id: iroh_next::EndpointId) -> NodeId {
+    NodeId::from_bytes(id.as_bytes()).expect("Iroh 0.35 and 1.0 share the key format")
+}
+
+/// Dial `primary`, and also dial `fallback` once `primary` has failed or has
+/// not connected within `delay` (at once for a zero `delay`). Returns the first
+/// connection made, or the last error if both fail.
+///
+/// The losing dial is dropped, which cancels it.
+async fn connect_with_fallback<T>(
+    primary: impl Future<Output = ServerResult<T>>,
+    fallback: impl Future<Output = ServerResult<T>>,
+    delay: Duration,
+) -> ServerResult<T> {
+    let primary = primary.fuse();
+    let fallback = fallback.fuse();
+    let delay = fedimint_core::runtime::sleep(delay).fuse();
+    futures::pin_mut!(primary, fallback, delay);
+
+    // Phase 1: only the primary dial runs.
+    let primary_err = futures::select! {
+        result = primary => match result {
+            Ok(connection) => return Ok(connection),
+            Err(err) => {
+                debug!(
+                    target: LOG_NET_IROH,
+                    err = %err.fmt_compact(),
+                    "Iroh 1.0 dial failed, dialing the Iroh 0.35 identity"
+                );
+                Some(err)
+            }
+        },
+        () = delay => {
+            debug!(
+                target: LOG_NET_IROH,
+                "Iroh 1.0 dial still pending, also dialing the Iroh 0.35 identity"
+            );
+            None
+        },
+    };
+
+    let Some(primary_err) = primary_err else {
+        // Phase 2: both dials race; the first connection wins.
+        let mut last_err = None;
+        loop {
+            let result = futures::select! {
+                result = primary => result,
+                result = fallback => result,
+                complete => break,
+            };
+            match result {
+                Ok(connection) => return Ok(connection),
+                Err(err) => last_err = Some(err),
+            }
+        }
+        return Err(last_err.expect("both dials ran and failed"));
+    };
+
+    fallback.await.inspect_err(|err| {
+        warn!(
+            target: LOG_NET_IROH,
+            primary_err = %primary_err.fmt_compact(),
+            err = %err.fmt_compact(),
+            "Both Iroh 1.0 and Iroh 0.35 dials failed"
+        );
+    })
 }
 
 fn node_addr_stable_to_next(stable: &iroh::NodeAddr) -> iroh_next::EndpointAddr {

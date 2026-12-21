@@ -24,8 +24,12 @@ fn stable_url() -> SafeUrl {
     url(&format!("iroh://{STABLE_ENDPOINT_ID}"))
 }
 
+/// The advertised Iroh 1.x endpoint, keeping the Iroh 0.35 identity of
+/// [`stable_url`] as fallback.
 fn next_url() -> SafeUrl {
-    url(&format!("iroh://{NEXT_ENDPOINT_ID}/v1"))
+    url(&format!(
+        "iroh://{NEXT_ENDPOINT_ID}/v1?fallback={STABLE_ENDPOINT_ID}"
+    ))
 }
 
 fn metadata(api_url: SafeUrl, next_endpoint: Option<&str>) -> GuardianMetadata {

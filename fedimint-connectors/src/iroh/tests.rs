@@ -488,3 +488,445 @@ async fn disabling_p2p_binds_no_ip_sockets_on_the_next_endpoint() {
         );
     }
 }
+
+/// Plain URLs route to the Iroh 0.35 stack only; `/v1` URLs to Iroh 1.0,
+/// with the 0.35 identity from `fallback` when present.
+#[test]
+fn iroh_url_routes() {
+    use crate::{IrohRoute, iroh_next_endpoint_url_with_fallback};
+
+    let stable_id = iroh_next::EndpointId::from_str(
+        "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+    )
+    .unwrap();
+    let next_id = iroh_next::EndpointId::from_str(TEST_ENDPOINT_ID).unwrap();
+    let stable_url = SafeUrl::parse(&format!("iroh://{stable_id}")).unwrap();
+
+    assert_eq!(
+        IrohRoute::from_url(&stable_url).unwrap(),
+        IrohRoute::Stable(stable_id)
+    );
+    assert_eq!(
+        IrohRoute::from_url(&iroh_next_endpoint_url(TEST_ENDPOINT_ID).unwrap()).unwrap(),
+        IrohRoute::Next {
+            endpoint: next_id,
+            fallback: None
+        }
+    );
+
+    let with_fallback =
+        iroh_next_endpoint_url_with_fallback(TEST_ENDPOINT_ID, &stable_url).unwrap();
+    assert_eq!(
+        with_fallback.as_str(),
+        format!("iroh://{next_id}/v1?fallback={stable_id}")
+    );
+    let route = IrohRoute::from_url(&with_fallback).unwrap();
+    assert_eq!(
+        route,
+        IrohRoute::Next {
+            endpoint: next_id,
+            fallback: Some(stable_id)
+        }
+    );
+    assert_eq!(route.stable_id(), Some(stable_id));
+
+    // URLs are encoded without their query, so the fallback is only ever
+    // held in memory: an invite code built from such a URL loses it, and
+    // invite codes must keep using the plain URLs.
+    let invite = InviteCode::new(
+        with_fallback.clone(),
+        PeerId::from(0),
+        FederationId::dummy(),
+        None,
+    );
+    let round_tripped = InviteCode::from_str(&invite.to_string()).unwrap();
+    assert_eq!(
+        IrohRoute::from_url(&round_tripped.url()).unwrap(),
+        IrohRoute::Next {
+            endpoint: next_id,
+            fallback: None
+        }
+    );
+
+    // Only a plain Iroh URL can be a fallback.
+    for not_a_fallback in [
+        iroh_next_endpoint_url(TEST_ENDPOINT_ID).unwrap(),
+        SafeUrl::parse("wss://guardian.example/").unwrap(),
+        SafeUrl::parse("iroh://not-a-node-id").unwrap(),
+    ] {
+        assert_eq!(
+            iroh_next_endpoint_url_with_fallback(TEST_ENDPOINT_ID, &not_a_fallback).unwrap(),
+            iroh_next_endpoint_url(TEST_ENDPOINT_ID).unwrap(),
+            "{not_a_fallback}"
+        );
+    }
+
+    for invalid in [
+        format!("iroh://{next_id}/v1?fallback=not-a-node-id"),
+        format!("iroh://{next_id}/v1?fallback={stable_id}&fallback={stable_id}"),
+        format!("iroh://{next_id}/v1?relay=https://relay.example/"),
+    ] {
+        assert!(
+            IrohRoute::from_url(&SafeUrl::parse(&invalid).unwrap()).is_err(),
+            "{invalid}"
+        );
+    }
+
+    // An Iroh-to-Iroh override keeps the `/v1` marker but not the
+    // fallback, which would dial the guardian the override replaces.
+    let replacement = SafeUrl::parse(&format!("iroh://{stable_id}")).unwrap();
+    assert_eq!(
+        preserve_iroh_next_marker(&with_fallback, &replacement).as_str(),
+        format!("iroh://{stable_id}/v1")
+    );
+}
+
+/// The primary dial gets [`crate::IROH_NEXT_FALLBACK_DELAY`] to itself;
+/// after that, or as soon as it fails, the fallback dial runs too and the
+/// first connection wins.
+#[tokio::test(start_paused = true)]
+async fn fallback_dial_starts_after_delay_or_primary_failure() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use fedimint_core::runtime::{Instant, sleep};
+
+    use super::connect_with_fallback;
+    use crate::{IROH_NEXT_FALLBACK_DELAY, ServerError, ServerResult};
+
+    let delay = IROH_NEXT_FALLBACK_DELAY;
+    let ok = |name: &'static str, after: Duration| async move {
+        sleep(after).await;
+        ServerResult::Ok(name)
+    };
+    let fail = |after: Duration| async move {
+        sleep(after).await;
+        ServerResult::<&'static str>::Err(ServerError::Connection("blocked".into()))
+    };
+    let never = || std::future::pending::<ServerResult<&'static str>>();
+
+    // A fast primary wins and the fallback is never polled.
+    let polled = Arc::new(AtomicBool::new(false));
+    let fallback = {
+        let polled = polled.clone();
+        async move {
+            polled.store(true, Ordering::SeqCst);
+            ServerResult::Ok("fallback")
+        }
+    };
+    let start = Instant::now();
+    assert_eq!(
+        connect_with_fallback(ok("primary", Duration::from_secs(1)), fallback, delay)
+            .await
+            .unwrap(),
+        "primary"
+    );
+    assert_eq!(Instant::now().duration_since(start), Duration::from_secs(1));
+    assert!(!polled.load(Ordering::SeqCst));
+
+    // A blocked primary: the fallback starts after the delay.
+    let start = Instant::now();
+    assert_eq!(
+        connect_with_fallback(never(), ok("fallback", Duration::from_secs(2)), delay)
+            .await
+            .unwrap(),
+        "fallback"
+    );
+    assert_eq!(
+        Instant::now().duration_since(start),
+        delay + Duration::from_secs(2)
+    );
+
+    // A primary that fails fast: the fallback starts at once.
+    let start = Instant::now();
+    assert_eq!(
+        connect_with_fallback(
+            fail(Duration::from_secs(1)),
+            ok("fallback", Duration::from_secs(2)),
+            delay
+        )
+        .await
+        .unwrap(),
+        "fallback"
+    );
+    assert_eq!(Instant::now().duration_since(start), Duration::from_secs(3));
+
+    // A slow primary still wins the race against a slower fallback.
+    let start = Instant::now();
+    assert_eq!(
+        connect_with_fallback(
+            ok("primary", delay + Duration::from_secs(1)),
+            ok("fallback", Duration::from_secs(5)),
+            delay
+        )
+        .await
+        .unwrap(),
+        "primary"
+    );
+    assert_eq!(
+        Instant::now().duration_since(start),
+        delay + Duration::from_secs(1)
+    );
+
+    // A slow primary that fails leaves the race to the fallback.
+    assert_eq!(
+        connect_with_fallback(
+            fail(delay + Duration::from_secs(1)),
+            ok("fallback", Duration::from_secs(5)),
+            delay
+        )
+        .await
+        .unwrap(),
+        "fallback"
+    );
+
+    // Both fail: an error, in either phase.
+    assert!(
+        connect_with_fallback(fail(Duration::ZERO), fail(Duration::ZERO), delay)
+            .await
+            .is_err()
+    );
+    assert!(
+        connect_with_fallback(fail(delay * 2), fail(Duration::from_secs(1)), delay)
+            .await
+            .is_err()
+    );
+}
+
+/// Real endpoints on localhost: an advertised Iroh 1.0 endpoint is used
+/// when it answers, the Iroh 0.35 fallback when it does not, and a plain
+/// URL reaches a 0.35 guardian.
+#[tokio::test]
+async fn advertised_endpoint_falls_back_to_the_iroh_0_35_identity() {
+    use std::net::SocketAddr;
+
+    use fedimint_core::module::FEDIMINT_API_ALPN;
+    use fedimint_core::runtime::Instant;
+    use iroh::{NodeAddr, NodeId};
+
+    use super::IrohConnector;
+    use crate::{Connector as _, IROH_NEXT_FALLBACK_DELAY, iroh_next_endpoint_url_with_fallback};
+
+    let localhost = SocketAddr::from(([127, 0, 0, 1], 0));
+    let stable_server = iroh::Endpoint::builder()
+        .relay_mode(iroh::RelayMode::Disabled)
+        .bind_addr_v4("127.0.0.1:0".parse().unwrap())
+        .alpns(vec![FEDIMINT_API_ALPN.to_vec()])
+        .bind()
+        .await
+        .expect("0.35 server binds");
+    let next_server = iroh_next::Endpoint::builder(iroh_next::endpoint::presets::Minimal)
+        .relay_mode(iroh_next::RelayMode::Disabled)
+        .bind_addr(localhost)
+        .expect("valid bind address")
+        .alpns(vec![FEDIMINT_API_ALPN.to_vec()])
+        .bind()
+        .await
+        .expect("1.0 server binds");
+    let stable_accept = fedimint_core::runtime::spawn("test 0.35 accept loop", {
+        let server = stable_server.clone();
+        async move {
+            while let Some(incoming) = server.accept().await {
+                if let Ok(connection) = incoming.await {
+                    fedimint_core::runtime::spawn("test 0.35 connection", async move {
+                        connection.closed().await
+                    });
+                }
+            }
+        }
+    });
+    let next_accept = fedimint_core::runtime::spawn("test 1.0 accept loop", {
+        let server = next_server.clone();
+        async move {
+            while let Some(incoming) = server.accept().await {
+                if let Ok(connection) = incoming.await {
+                    fedimint_core::runtime::spawn("test 1.0 connection", async move {
+                        connection.closed().await
+                    });
+                }
+            }
+        }
+    });
+
+    let stable_id = stable_server.node_id();
+    let stable_addr = stable_server.bound_sockets().0;
+    let next_id = NodeId::from_bytes(next_server.id().as_bytes()).unwrap();
+    let next_addr = *next_server
+        .bound_sockets()
+        .first()
+        .expect("1.0 server has a socket");
+    // An endpoint id with no server behind it: its packets go to a UDP
+    // port nothing answers on, like a network that blocks Iroh 1.0.
+    let blocked_id = NodeId::from_str(TEST_ENDPOINT_ID).unwrap();
+    let blackhole = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let blocked_addr = blackhole.local_addr().unwrap();
+
+    let connector = IrohConnector::new_no_overrides(
+        None,
+        false,
+        true,
+        std::sync::Arc::new(tokio::sync::watch::channel(0).0),
+    )
+    .await
+    .expect("client endpoints bind")
+    .with_connection_override(
+        stable_id,
+        NodeAddr::new(stable_id).with_direct_addresses([stable_addr]),
+    )
+    .with_connection_override(
+        next_id,
+        NodeAddr::new(next_id).with_direct_addresses([next_addr]),
+    )
+    .with_connection_override(
+        blocked_id,
+        NodeAddr::new(blocked_id).with_direct_addresses([blocked_addr]),
+    );
+    let stable_url = SafeUrl::parse(&format!("iroh://{stable_id}")).unwrap();
+    let next_connected = |id: NodeId| {
+        connector
+            .next_connections
+            .lock()
+            .unwrap()
+            .get(&id)
+            .is_some_and(|connection| connection.close_reason().is_none())
+    };
+
+    // Iroh 1.0 answers: it is used, without waiting for the fallback.
+    let url = iroh_next_endpoint_url_with_fallback(&next_id.to_string(), &stable_url).unwrap();
+    let start = Instant::now();
+    let connection = connector.connect_guardian(&url, None).await.unwrap();
+    assert!(connection.is_connected());
+    assert!(
+        Instant::now().duration_since(start) < IROH_NEXT_FALLBACK_DELAY,
+        "{:?}",
+        Instant::now().duration_since(start)
+    );
+    assert!(next_connected(next_id));
+
+    // Iroh 1.0 is blocked: the 0.35 identity is dialed after the delay.
+    let url = iroh_next_endpoint_url_with_fallback(&blocked_id.to_string(), &stable_url).unwrap();
+    let start = Instant::now();
+    let connection = connector.connect_guardian(&url, None).await.unwrap();
+    assert!(connection.is_connected());
+    let elapsed = Instant::now().duration_since(start);
+    assert!(
+        IROH_NEXT_FALLBACK_DELAY <= elapsed && elapsed < IROH_NEXT_FALLBACK_DELAY * 2,
+        "{elapsed:?}"
+    );
+    assert!(!next_connected(blocked_id));
+    assert!(
+        stable_server
+            .remote_info(connector.stable.node_id())
+            .is_some()
+    );
+
+    // Without a fallback, a blocked Iroh 1.0 endpoint is not reached.
+    let url = crate::iroh_next_endpoint_url(&blocked_id.to_string()).unwrap();
+    assert!(
+        tokio::time::timeout(
+            IROH_NEXT_FALLBACK_DELAY * 2,
+            connector.connect_guardian(&url, None)
+        )
+        .await
+        .map_or(true, |result| result.is_err())
+    );
+
+    // A plain URL reaches a 0.35 guardian.
+    let connection = connector.connect_guardian(&stable_url, None).await.unwrap();
+    assert!(connection.is_connected());
+
+    connector.next.close().await;
+    connector.stable.close().await;
+    stable_server.close().await;
+    next_server.close().await;
+    stable_accept.abort();
+    next_accept.abort();
+}
+
+/// The client's Iroh 1.0 endpoint only homes on Fedimint relays, and still
+/// reaches a guardian homed on a relay outside that map (here n0's public
+/// relays) through the relay URL in the guardian's address. Relay-only on
+/// both sides, like a phone. Needs internet access.
+#[tokio::test]
+#[ignore = "needs internet access"]
+async fn custom_relay_client_reaches_peer_homed_on_another_relay() {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use iroh_next::endpoint::presets::Minimal;
+    use iroh_next::{Endpoint, RelayMode};
+
+    use super::{IrohConnector, default_iroh_v1_relay_mode};
+
+    const ALPN: &[u8] = b"test-api";
+
+    let server = Endpoint::builder(Minimal)
+        .relay_mode(RelayMode::Default)
+        .clear_ip_transports()
+        .alpns(vec![ALPN.to_vec()])
+        .bind()
+        .await
+        .expect("server binds");
+    tokio::time::timeout(Duration::from_secs(30), server.online())
+        .await
+        .expect("server finds a home relay");
+    let server_addr = server.addr();
+    let server_relays: Vec<_> = server_addr.relay_urls().cloned().collect();
+    let iroh_next::RelayMode::Custom(fedimint_relays) = default_iroh_v1_relay_mode() else {
+        panic!("Fedimint relays are a custom map");
+    };
+    assert!(!server_relays.is_empty());
+    for relay in &server_relays {
+        assert!(
+            !fedimint_relays.contains(relay),
+            "server homed on a Fedimint relay: {relay}"
+        );
+    }
+    let accept = fedimint_core::runtime::spawn("test iroh accept loop", {
+        let server = server.clone();
+        async move {
+            while let Some(incoming) = server.accept().await {
+                if let Ok(connection) = incoming.await {
+                    fedimint_core::runtime::spawn("test iroh connection", async move {
+                        connection.closed().await
+                    });
+                }
+            }
+        }
+    });
+
+    let connector = IrohConnector::new_no_overrides(
+        None,
+        false,
+        false,
+        Arc::new(tokio::sync::watch::channel(0).0),
+    )
+    .await
+    .expect("client endpoints bind");
+    tokio::time::timeout(Duration::from_secs(30), connector.next.online())
+        .await
+        .expect("client finds a home relay");
+    let client_relays: Vec<_> = connector.next.addr().relay_urls().cloned().collect();
+    assert!(
+        client_relays
+            .iter()
+            .all(|relay| fedimint_relays.contains(relay)),
+        "client homed outside the Fedimint relays: {client_relays:?}"
+    );
+
+    let connection = tokio::time::timeout(
+        Duration::from_secs(30),
+        connector.next.connect(server_addr, ALPN),
+    )
+    .await
+    .expect("connects in time")
+    .expect("connects");
+    let paths = connection.paths();
+    assert!(paths.iter().all(|path| path.is_relay()), "{paths:?}");
+    println!("client home relays {client_relays:?} reached server homed on {server_relays:?}");
+
+    connector.next.close().await;
+    server.close().await;
+    accept.abort();
+}

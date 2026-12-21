@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use api::{DynGlobalApi, FederationApiExt as _};
 use fedimint_connectors::error::ServerError;
-use fedimint_connectors::{ConnectorRegistry, iroh_next_endpoint_url};
+use fedimint_connectors::{ConnectorRegistry, iroh_next_endpoint_url_with_fallback};
 use fedimint_core::PeerId;
 use fedimint_core::config::{ClientConfig, FederationId, PeerUrl};
 use fedimint_core::endpoint_constants::CLIENT_CONFIG_ENDPOINT;
@@ -291,9 +291,10 @@ fn verify_guardian_metadata(
 /// metadata, else its API announcement, else its configured URL.
 ///
 /// With `iroh_next`, an `iroh://` URL is replaced by the Iroh 1.x endpoint the
-/// guardian advertises in its metadata; the Iroh 0.35 identity is not kept as
-/// a fallback. Returns `None` for a guardian that advertises an invalid
-/// endpoint.
+/// guardian advertises in its metadata. The Iroh 0.35 identity of the replaced
+/// URL is kept in the returned URL as a fallback, which the connector dials if
+/// the Iroh 1.x endpoint does not connect in time. Returns `None` for a
+/// guardian that advertises an invalid endpoint.
 pub fn guardian_api_url(
     peer: PeerId,
     configured: &SafeUrl,
@@ -309,7 +310,7 @@ pub fn guardian_api_url(
     let next_endpoint = metadata.and_then(|metadata| metadata.iroh_next_endpoint.as_ref());
     match next_endpoint {
         Some(endpoint) if iroh_next && url.scheme() == "iroh" => {
-            match iroh_next_endpoint_url(endpoint) {
+            match iroh_next_endpoint_url_with_fallback(endpoint, url) {
                 Ok(next_url) => {
                     debug!(
                         target: LOG_CLIENT_NET,

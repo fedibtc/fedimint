@@ -52,6 +52,11 @@ pub enum ConnectorError {
     #[error("Unsupported Iroh api url path {path}")]
     UnsupportedUrlPath { path: String },
 
+    /// The Iroh api url carries a query parameter this build does not know, or
+    /// the same one twice.
+    #[error("Unsupported Iroh api url query parameter {key}")]
+    UnsupportedUrlQuery { key: String },
+
     /// The transport refused the connection or failed to start.
     #[error("Transport failure")]
     Transport(#[source] Box<dyn std::error::Error + Send + Sync>),
