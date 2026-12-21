@@ -65,7 +65,12 @@ async fn advertised_iroh_next_endpoint_rewrites_iroh_url_to_metadata_endpoint() 
 
     assert_eq!(
         urls.get(&peer_id),
-        Some(&SafeUrl::parse(&format!("iroh://{next_endpoint}/v1")).expect("valid URL"))
+        Some(
+            &SafeUrl::parse(&format!(
+                "iroh://{next_endpoint}/v1?fallback={STABLE_ENDPOINT_ID}"
+            ))
+            .expect("valid URL")
+        )
     );
 }
 
