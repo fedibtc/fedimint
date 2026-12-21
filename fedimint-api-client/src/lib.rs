@@ -10,7 +10,9 @@ use std::time::Duration;
 
 use api::{DynGlobalApi, FederationApiExt as _};
 use fedimint_connectors::error::ServerError;
-use fedimint_connectors::{ConnectorRegistry, iroh_next_endpoint_url_with_fallback};
+use fedimint_connectors::{
+    ConnectorRegistry, iroh_next_endpoint_url_with_fallback, without_iroh_fallback,
+};
 use fedimint_core::PeerId;
 use fedimint_core::config::{ClientConfig, FederationId, PeerUrl};
 use fedimint_core::endpoint_constants::CLIENT_CONFIG_ENDPOINT;
@@ -93,7 +95,8 @@ const GUARDIAN_METADATA_TIMEOUT: Duration = Duration::from_secs(5);
 /// federation's.
 ///
 /// Only the URLs are taken from this single, unverified answer: the federation
-/// id commits to them and to nothing else in the config.
+/// id commits to them and to nothing else in the config. It does not commit to
+/// an Iroh URL's query, so any Iroh fallback query is dropped.
 fn invite_peer_api_endpoints(
     cfg: ClientConfig,
     federation_id: FederationId,
@@ -103,7 +106,20 @@ fn invite_peer_api_endpoints(
             "FederationId in invite code does not match client config".to_string(),
         ));
     }
-    Ok(cfg.global.api_endpoints)
+    Ok(cfg
+        .global
+        .api_endpoints
+        .into_iter()
+        .map(|(peer, peer_url)| {
+            (
+                peer,
+                PeerUrl {
+                    url: without_iroh_fallback(&peer_url.url),
+                    ..peer_url
+                },
+            )
+        })
+        .collect())
 }
 
 /// Tries to download the [`ClientConfig`] only once.
@@ -200,7 +216,7 @@ fn guardian_urls_from_metadata(
         .global
         .api_endpoints
         .iter()
-        .filter_map(|(peer, peer_url)| {
+        .map(|(peer, peer_url)| {
             let verified = metadata.get(peer).filter(|signed| {
                 keys.and_then(|keys| keys.get(peer))
                     .is_some_and(|key| signed.verify(SECP256K1, key, now).is_ok())
@@ -211,8 +227,8 @@ fn guardian_urls_from_metadata(
                 verified.map(SignedGuardianMetadata::guardian_metadata),
                 None,
                 iroh_next,
-            )?;
-            Some((*peer, url))
+            );
+            (*peer, url)
         })
         .collect()
 }
@@ -293,19 +309,26 @@ fn verify_guardian_metadata(
 /// With `iroh_next`, an `iroh://` URL is replaced by the Iroh 1.x endpoint the
 /// guardian advertises in its metadata. The Iroh 0.35 identity of the replaced
 /// URL is kept in the returned URL as a fallback, which the connector dials if
-/// the Iroh 1.x endpoint does not connect in time. Returns `None` for a
-/// guardian that advertises an invalid endpoint.
+/// the Iroh 1.x endpoint does not connect in time. A guardian that advertises
+/// an invalid endpoint keeps its URL, so the federation keeps its peer count
+/// and thresholds.
+///
+/// Only this function adds an Iroh fallback: any fallback query in its inputs
+/// is dropped.
 pub fn guardian_api_url(
     peer: PeerId,
     configured: &SafeUrl,
     metadata: Option<&GuardianMetadata>,
     announced: Option<&SafeUrl>,
     iroh_next: bool,
-) -> Option<SafeUrl> {
-    let url = metadata
-        .and_then(|metadata| metadata.api_urls.first())
-        .or(announced)
-        .unwrap_or(configured);
+) -> SafeUrl {
+    let url = without_iroh_fallback(
+        metadata
+            .and_then(|metadata| metadata.api_urls.first())
+            .or(announced)
+            .unwrap_or(configured),
+    );
+    let url = &url;
 
     let next_endpoint = metadata.and_then(|metadata| metadata.iroh_next_endpoint.as_ref());
     match next_endpoint {
@@ -318,20 +341,20 @@ pub fn guardian_api_url(
                         %next_url,
                         "Using iroh-next endpoint from guardian metadata",
                     );
-                    Some(next_url)
+                    next_url
                 }
                 Err(err) => {
                     warn!(
                         target: LOG_CLIENT_NET,
                         %peer,
                         err = %err.fmt_compact(),
-                        "Ignoring peer with invalid advertised iroh-next endpoint",
+                        "Ignoring invalid advertised iroh-next endpoint",
                     );
-                    None
+                    url.clone()
                 }
             }
         }
-        _ => Some(url.clone()),
+        _ => url.clone(),
     }
 }
 

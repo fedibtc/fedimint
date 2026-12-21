@@ -1,6 +1,7 @@
 use super::{
     ApiMethod, ApiRequestErased, Arc, ConnectorRegistry, IConnection, IGuardianConnection, Mutex,
-    SafeUrl, ServerResult, Value, apply, async_trait_maybe_send, watch,
+    SafeUrl, ServerResult, Value, apply, async_trait_maybe_send, iroh_next_endpoint_url,
+    iroh_next_endpoint_url_with_fallback, watch,
 };
 
 #[derive(Debug)]
@@ -174,4 +175,47 @@ fn connector_builder_equality_includes_routing_overrides() {
         "ws://override.example/".parse().unwrap(),
     );
     assert_ne!(defaults, overridden);
+}
+
+/// An override for an advertised Iroh 1.0 URL still applies once the URL
+/// carries the internal fallback, keeps the `/v1` marker, and drops the
+/// fallback.
+#[tokio::test]
+async fn override_matches_advertised_url_with_fallback() {
+    let next_id = "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c";
+    let stable: SafeUrl = "iroh://d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+        .parse()
+        .unwrap();
+    let advertised = iroh_next_endpoint_url(next_id).unwrap();
+    let with_fallback = iroh_next_endpoint_url_with_fallback(next_id, &stable).unwrap();
+    assert_ne!(
+        advertised.clone().to_unsafe(),
+        with_fallback.clone().to_unsafe()
+    );
+
+    let target: SafeUrl = "iroh://0f2fe4bea7e5e5a5cd60d9a8e7cfbd9c35f4f1b0f4d4c0a1db6b4c8d8e0a5b4c"
+        .parse()
+        .unwrap();
+    let ws_target: SafeUrl = "ws://override.example/".parse().unwrap();
+    for (replacement, expected) in [
+        (target.clone(), {
+            let mut expected = target.clone().to_unsafe();
+            expected.set_path("/v1");
+            expected
+        }),
+        (ws_target.clone(), ws_target.clone().to_unsafe()),
+    ] {
+        let registry = ConnectorRegistry::build_from_client_defaults()
+            .with_connection_override(advertised.clone(), replacement)
+            .bind()
+            .await;
+        for url in [&advertised, &with_fallback] {
+            assert_eq!(
+                registry.guardian_override(url).map(SafeUrl::to_unsafe),
+                Some(expected.clone()),
+                "{}",
+                url.clone().to_unsafe()
+            );
+        }
+    }
 }

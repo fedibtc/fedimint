@@ -45,11 +45,11 @@ fn advertised_endpoint_replaces_the_iroh_identity_only_when_enabled() {
 
     assert_eq!(
         guardian_api_url(peer, &stable_url(), Some(&advertised), None, true),
-        Some(next_url())
+        next_url()
     );
     assert_eq!(
         guardian_api_url(peer, &stable_url(), Some(&advertised), None, false),
-        Some(stable_url())
+        stable_url()
     );
     // A guardian that advertises no Iroh 1.x endpoint stays on its Iroh 0.35
     // identity.
@@ -61,11 +61,11 @@ fn advertised_endpoint_replaces_the_iroh_identity_only_when_enabled() {
             None,
             true
         ),
-        Some(stable_url())
+        stable_url()
     );
     assert_eq!(
         guardian_api_url(peer, &stable_url(), None, None, true),
-        Some(stable_url())
+        stable_url()
     );
 }
 
@@ -78,7 +78,7 @@ fn metadata_url_wins_over_announcement_and_config() {
 
     assert_eq!(
         guardian_api_url(peer, &configured, None, Some(&announced), true),
-        Some(announced.clone())
+        announced.clone()
     );
     assert_eq!(
         guardian_api_url(
@@ -89,12 +89,14 @@ fn metadata_url_wins_over_announcement_and_config() {
             true
         ),
         // Not an iroh URL, so the advertised Iroh 1.x endpoint is not used.
-        Some(from_metadata)
+        from_metadata
     );
 }
 
+/// A guardian whose advertised endpoint is invalid keeps its URL, so the
+/// federation keeps its peer count and thresholds.
 #[test]
-fn invalid_advertised_endpoint_drops_the_guardian() {
+fn invalid_advertised_endpoint_keeps_the_guardian() {
     let advertised = metadata(stable_url(), Some("not-an-endpoint-id"));
 
     assert_eq!(
@@ -105,7 +107,33 @@ fn invalid_advertised_endpoint_drops_the_guardian() {
             None,
             true
         ),
-        None
+        stable_url()
+    );
+}
+
+/// A fallback query only comes from `guardian_api_url` itself: one in the
+/// configured, announced or advertised URL is dropped.
+#[test]
+fn fallback_query_in_inputs_is_dropped() {
+    let forged = url(&format!(
+        "iroh://{NEXT_ENDPOINT_ID}/v1?fallback={STABLE_ENDPOINT_ID}"
+    ));
+    let bare = url(&format!("iroh://{NEXT_ENDPOINT_ID}/v1"));
+    let peer = PeerId::from(0);
+    assert_eq!(guardian_api_url(peer, &forged, None, None, true), bare);
+    assert_eq!(
+        guardian_api_url(peer, &stable_url(), None, Some(&forged), true),
+        bare
+    );
+    assert_eq!(
+        guardian_api_url(
+            peer,
+            &stable_url(),
+            Some(&metadata(forged, None)),
+            None,
+            true
+        ),
+        bare
     );
 }
 
@@ -230,4 +258,36 @@ fn keys_from_an_invite_peer_cannot_redirect_guardians() {
     let urls = guardian_urls_from_metadata(&agreed, &genuine_metadata, true, now);
     assert_eq!(urls.get(&PeerId::from(0)), Some(&next_url()));
     assert_eq!(urls.get(&PeerId::from(1)), configured.get(&PeerId::from(1)));
+}
+
+/// The federation id does not commit to a URL's query, so a fallback query
+/// an invite peer adds to a configured `/v1` URL in the config JSON it sends
+/// passes the id check. It is dropped before any guardian is dialed.
+#[test]
+fn invite_peer_cannot_add_an_iroh_fallback() {
+    let mut agreed = config(BTreeMap::new());
+    agreed
+        .global
+        .api_endpoints
+        .get_mut(&PeerId::from(0))
+        .unwrap()
+        .url = url(&format!("iroh://{NEXT_ENDPOINT_ID}/v1"));
+    let federation_id = agreed.global.calculate_federation_id();
+
+    let mut json = serde_json::to_value(&agreed).unwrap();
+    json["api_endpoints"]["0"]["url"] = serde_json::Value::String(format!(
+        "iroh://{NEXT_ENDPOINT_ID}/v1?fallback={STABLE_ENDPOINT_ID}"
+    ));
+    let forged: ClientConfig = serde_json::from_value(json).unwrap();
+    assert_ne!(
+        forged.global.api_endpoints[&PeerId::from(0)].url,
+        agreed.global.api_endpoints[&PeerId::from(0)].url,
+        "the JSON keeps the query"
+    );
+    assert_eq!(forged.global.calculate_federation_id(), federation_id);
+
+    assert_eq!(
+        invite_peer_api_endpoints(forged, federation_id).expect("the id matches"),
+        agreed.global.api_endpoints
+    );
 }

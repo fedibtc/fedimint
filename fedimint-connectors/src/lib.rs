@@ -113,6 +113,23 @@ pub fn iroh_next_endpoint_url_with_fallback(
     Ok(url.into())
 }
 
+/// `url` without the Iroh fallback query of
+/// [`iroh_next_endpoint_url_with_fallback`].
+///
+/// The connector dials the fallback in an `iroh://` URL's query, but URL
+/// encoding drops the query, so a federation id or any other encoding-based
+/// commitment does not cover it. Pass every Iroh URL taken from an
+/// unauthenticated source, such as the config one invite peer sends, through
+/// this before dialing it.
+pub fn without_iroh_fallback(url: &SafeUrl) -> SafeUrl {
+    if url.scheme() != "iroh" || url.clone().to_unsafe().query().is_none() {
+        return url.clone();
+    }
+    let mut url = url.clone().to_unsafe();
+    url.set_query(None);
+    url.into()
+}
+
 /// The Iroh 0.35 node id of a plain `iroh://<node-id>` URL.
 fn iroh_stable_node_id(url: &SafeUrl) -> Option<iroh_next::EndpointId> {
     if url.scheme() != "iroh" || !matches!(is_iroh_next_endpoint_url(url), Ok(false)) {
@@ -612,6 +629,18 @@ impl ConnectorRegistry {
         self.inner.initialized.wait().await;
     }
 
+    /// The connectivity override for a guardian `url`, if one is configured.
+    ///
+    /// Overrides are keyed by the URL without the internal Iroh fallback
+    /// query, and an Iroh-to-Iroh override keeps the `/v1` marker but not the
+    /// fallback, which would dial the guardian the override replaces.
+    fn guardian_override(&self, url: &SafeUrl) -> Option<SafeUrl> {
+        self.inner
+            .connection_overrides
+            .get(&without_iroh_fallback(url))
+            .map(|replacement| preserve_iroh_next_marker(url, replacement))
+    }
+
     /// Connect to a given `url` using matching [`Connector`]
     ///
     /// This is the main function consumed by the downstream use for making
@@ -628,11 +657,7 @@ impl ConnectorRegistry {
         );
         let _ = self.inner.initialized.set(());
 
-        let replacement = self
-            .inner
-            .connection_overrides
-            .get(url)
-            .map(|replacement| preserve_iroh_next_marker(url, replacement));
+        let replacement = self.guardian_override(url);
         let url = match replacement.as_ref() {
             Some(replacement) => {
                 trace!(
@@ -769,10 +794,8 @@ impl ConnectorRegistry {
     /// is registered, or if the matching connector has not been initialized
     /// yet (i.e. no connection attempt has been made).
     pub fn connectivity(&self, url: &SafeUrl) -> Connectivity {
-        let url = match self.inner.connection_overrides.get(url) {
-            Some(replacement) => replacement,
-            None => url,
-        };
+        let replacement = self.guardian_override(url);
+        let url = replacement.as_ref().unwrap_or(url);
 
         let Some((_, connector_cell)) = self.inner.connectors_lazy.get(url.scheme()) else {
             return Connectivity::Unknown;
@@ -791,10 +814,8 @@ impl ConnectorRegistry {
         url: &SafeUrl,
         path_timeout: Duration,
     ) -> ServerResult<Option<IrohPeerInfo>> {
-        let url = match self.inner.connection_overrides.get(url) {
-            Some(replacement) => replacement,
-            None => url,
-        };
+        let replacement = self.guardian_override(url);
+        let url = replacement.as_ref().unwrap_or(url);
 
         let Some((init_fn, connector_cell)) = self.inner.connectors_lazy.get(url.scheme()) else {
             return Ok(None);
