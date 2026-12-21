@@ -109,15 +109,15 @@ async fn non_iroh_url_is_not_rewritten_to_advertised_iroh_next_endpoint() {
 }
 
 #[tokio::test]
-async fn malformed_advertised_iroh_next_endpoint_does_not_fall_back() {
+async fn malformed_advertised_iroh_next_endpoint_keeps_the_iroh_url() {
     let db = Database::new(MemDatabase::new(), ModuleRegistry::default());
     let peer_id = PeerId::from(0);
     let stable_url = SafeUrl::parse(&format!("iroh://{STABLE_ENDPOINT_ID}")).expect("valid URL");
     insert_guardian_metadata(&db, peer_id, stable_url.clone(), Some("not-an-endpoint-id")).await;
 
-    let urls = get_api_urls(&db, &test_config(peer_id, stable_url), true).await;
+    let urls = get_api_urls(&db, &test_config(peer_id, stable_url.clone()), true).await;
 
-    assert!(!urls.contains_key(&peer_id));
+    assert_eq!(urls.get(&peer_id), Some(&stable_url));
 }
 
 #[test]

@@ -258,7 +258,7 @@ pub async fn get_api_urls(
     cfg.global
         .api_endpoints
         .iter()
-        .filter_map(|(peer_id, peer_url)| {
+        .map(|(peer_id, peer_url)| {
             let url = guardian_api_url(
                 *peer_id,
                 &peer_url.url,
@@ -269,8 +269,8 @@ pub async fn get_api_urls(
                     .get(peer_id)
                     .map(|a| &a.api_announcement.api_url),
                 client_iroh_next_enabled,
-            )?;
-            Some((*peer_id, url))
+            );
+            (*peer_id, url)
         })
         .collect()
 }

@@ -1427,6 +1427,17 @@ mod tests {
                 .is_some_and(|connection| connection.close_reason().is_none())
         };
 
+        // A plain URL reaches a guardian that serves its API identity only on
+        // Iroh 1.0, through the race of both stacks.
+        let plain_next_url = SafeUrl::parse(&format!("iroh://{next_id}")).unwrap();
+        let connection = connector
+            .connect_guardian(&plain_next_url, None)
+            .await
+            .unwrap();
+        // Either stack may win here: a direct 0.35 QUIC handshake is accepted
+        // by the Iroh 1.0 listener as well; only the relay protocols differ.
+        assert!(connection.is_connected());
+
         // Iroh 1.0 answers: it is used, without waiting for the fallback.
         let url = iroh_next_endpoint_url_with_fallback(&next_id.to_string(), &stable_url).unwrap();
         let start = Instant::now();
