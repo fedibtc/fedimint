@@ -22,6 +22,7 @@ async fn guardian_iroh_endpoints_accept_post_quantum_and_classical_clients() -> 
     use std::sync::Arc;
     use std::time::Duration;
 
+    use fedimint_connectors::iroh_metrics::IrohEndpointMetrics;
     use iroh_next::endpoint::presets::{Empty, Minimal};
     use iroh_next::{Endpoint, RelayMode};
     use tokio_rustls::rustls::crypto::CryptoProvider;
@@ -29,7 +30,6 @@ async fn guardian_iroh_endpoints_accept_post_quantum_and_classical_clients() -> 
 
     use super::build_iroh_v1_endpoint;
     use crate::net::p2p_connector::{FEDIMINT_P2P_ALPN, IrohConnector};
-    use fedimint_connectors::iroh_metrics::IrohEndpointMetrics;
 
     const API_ALPN: &[u8] = b"test-api";
     let bind_addr = SocketAddr::from(([127, 0, 0, 1], 0));

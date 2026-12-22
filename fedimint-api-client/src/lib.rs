@@ -277,12 +277,12 @@ fn verify_guardian_metadata(
         let guardian_pub_key = guardian_pub_keys
             .get(peer)
             .ok_or(VerifyGuardianMetadataError::MissingPublicKey { peer: *peer })?;
-        signed.verify(SECP256K1, guardian_pub_key, now).map_err(|source| {
-            VerifyGuardianMetadataError::InvalidSignature {
+        signed
+            .verify(SECP256K1, guardian_pub_key, now)
+            .map_err(|source| VerifyGuardianMetadataError::InvalidSignature {
                 peer: *peer,
                 source,
-            }
-        })?;
+            })?;
     }
     Ok(metadata)
 }

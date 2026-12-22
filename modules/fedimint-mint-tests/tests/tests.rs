@@ -27,10 +27,10 @@ use fedimint_mint_client::api::MintFederationApi;
 use fedimint_mint_client::client_db::{NextECashNoteIndexKey, NoteKey};
 use fedimint_mint_client::{
     MintClientInit, MintClientModule, MintClientStateMachines, MintOperationMeta,
-    MintOperationMetaVariant, Note, OOBNotes, ReissueExternalNotesError,
-    ReissueExternalNotesState, SelectNotesWithAtleastAmount, SelectNotesWithExactAmount,
-    SpendOOBError, SpendOOBState, SpendableNote, SpendableNoteUndecoded,
-    SubscribeReissueExternalNotesError, SubscribeSpendNotesError, ValidateNotesError,
+    MintOperationMetaVariant, Note, OOBNotes, ReissueExternalNotesError, ReissueExternalNotesState,
+    SelectNotesWithAtleastAmount, SelectNotesWithExactAmount, SpendOOBError, SpendOOBState,
+    SpendableNote, SpendableNoteUndecoded, SubscribeReissueExternalNotesError,
+    SubscribeSpendNotesError, ValidateNotesError,
 };
 use fedimint_mint_common::{MintInput, MintInputV0, MintOutput, Nonce};
 use fedimint_mint_server::MintInit;

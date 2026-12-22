@@ -439,10 +439,14 @@ async fn iroh_next_client_offers_post_quantum_key_exchange() {
     .await;
     let (classical, classical_task) = server(None).await;
 
-    let connector =
-        IrohConnector::new_no_overrides(None, false, true, Arc::new(tokio::sync::watch::channel(0).0))
-            .await
-            .expect("client endpoints bind");
+    let connector = IrohConnector::new_no_overrides(
+        None,
+        false,
+        true,
+        Arc::new(tokio::sync::watch::channel(0).0),
+    )
+    .await
+    .expect("client endpoints bind");
     for server in [&ml_kem_only, &classical] {
         let connection = tokio::time::timeout(
             Duration::from_secs(10),

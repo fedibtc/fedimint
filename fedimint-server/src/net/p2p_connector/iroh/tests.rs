@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 
+use fedimint_connectors::iroh_metrics::IrohEndpointMetrics;
 use fedimint_core::PeerId;
 use fedimint_metrics::MetricsScope;
 use fedimint_server_core::dashboard_ui::ConnectionType;
@@ -9,7 +10,6 @@ use iroh_next::{RelayUrl, TransportAddr};
 
 use super::endpoint::guardian_pkarr_addr_filter;
 use super::{IP2PConnector, IrohConnector, endpoint_id_stable_to_next, secret_key_stable_to_next};
-use fedimint_connectors::iroh_metrics::IrohEndpointMetrics;
 
 #[test]
 fn stable_identity_converts_to_same_iroh_v1_identity() {
