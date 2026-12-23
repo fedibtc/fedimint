@@ -3838,8 +3838,7 @@ dependencies = [
 [[package]]
 name = "fedimint-ldk-node"
 version = "0.7.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6d3a661de29bbeda13edfe59ea8f7d5258e3251bf95e497e11c433293ce3dbcc"
+source = "git+https://github.com/fedibtc/ldk-node?rev=07b1d283d30d707c02938f278346733247fed76b#07b1d283d30d707c02938f278346733247fed76b"
 dependencies = [
  "base64 0.22.1",
  "bdk_chain",
