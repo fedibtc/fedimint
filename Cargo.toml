@@ -439,7 +439,7 @@ iroh-relay = { git = "https://github.com/fedibtc/iroh", rev = "fef0f4ad24471fc5c
 # `fedimint_connectors::iroh_metrics` exports, and a restart of relay
 # connection actors that stop answering. `iroh` uses the other crates by path,
 # so all four come from this checkout.
-iroh-1 = { git = "https://github.com/fedibtc/iroh", rev = "bda3d3a5368eaf175cda3123b5866090967aed5f", package = "iroh" }
-iroh-base-1 = { git = "https://github.com/fedibtc/iroh", rev = "bda3d3a5368eaf175cda3123b5866090967aed5f", package = "iroh-base" }
-iroh-dns-1 = { git = "https://github.com/fedibtc/iroh", rev = "bda3d3a5368eaf175cda3123b5866090967aed5f", package = "iroh-dns" }
-iroh-relay-1 = { git = "https://github.com/fedibtc/iroh", rev = "bda3d3a5368eaf175cda3123b5866090967aed5f", package = "iroh-relay" }
+iroh-1 = { git = "https://github.com/fedibtc/iroh", rev = "f380dc3509b494239a5b2ac2a27c3ed57810e2af", package = "iroh" }
+iroh-base-1 = { git = "https://github.com/fedibtc/iroh", rev = "f380dc3509b494239a5b2ac2a27c3ed57810e2af", package = "iroh-base" }
+iroh-dns-1 = { git = "https://github.com/fedibtc/iroh", rev = "f380dc3509b494239a5b2ac2a27c3ed57810e2af", package = "iroh-dns" }
+iroh-relay-1 = { git = "https://github.com/fedibtc/iroh", rev = "f380dc3509b494239a5b2ac2a27c3ed57810e2af", package = "iroh-relay" }
