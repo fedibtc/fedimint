@@ -425,8 +425,14 @@ impl Federation {
                 .await
                 .context("Awaiting invite code file")?;
 
-                download_from_invite_code(&connectors, &InviteCode::from_str(&invite_code)?)
-                    .await?;
+                // Test processes give up on this download after about a second and a
+                // half, and on a busy machine the guardians can take longer than that
+                // after DKG until they answer.
+                let invite_code = InviteCode::from_str(&invite_code)?;
+                poll_simple("downloading client config", || async {
+                    download_from_invite_code(&connectors, &invite_code).await
+                })
+                .await?;
             }
 
             // copy over invite-code file to client directory
