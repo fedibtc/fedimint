@@ -13,6 +13,10 @@
 //! wire: the resolver answers repeated lookups from its cache, and retries a
 //! failing lookup itself. The counts show whether DNS works, which is what
 //! sends a failing resolver's query rate up.
+//!
+//! Iroh 1.x replaces the task that serves a relay connection if it stops
+//! answering. This also exports how often that happened to each kind of
+//! endpoint.
 
 #![allow(clippy::disallowed_types)]
 // Prometheus collectors return `HashMap`-backed descriptors.
@@ -76,6 +80,8 @@ struct Reading {
     datagrams: Option<[u64; 6]>,
     /// Per [`DIRECTIONS`] entry.
     qad_bytes: Option<[u64; 2]>,
+    /// Relay connection tasks replaced because they stopped answering.
+    relay_tasks_replaced: Option<u64>,
 }
 
 impl Reading {
@@ -93,6 +99,9 @@ impl Reading {
         add_all(&mut self.bytes, &other.bytes);
         add_some(&mut self.datagrams, other.datagrams.as_ref());
         add_some(&mut self.qad_bytes, other.qad_bytes.as_ref());
+        if let Some(replaced) = other.relay_tasks_replaced {
+            *self.relay_tasks_replaced.get_or_insert(0) += replaced;
+        }
     }
 }
 
@@ -119,6 +128,7 @@ impl Counters {
                 ],
                 datagrams: None,
                 qad_bytes: None,
+                relay_tasks_replaced: None,
             },
             Self::V1 { socket, net_report } => Reading {
                 bytes: [
@@ -141,6 +151,7 @@ impl Counters {
                     net_report.qad_send_bytes.get(),
                     net_report.qad_recv_bytes.get(),
                 ]),
+                relay_tasks_replaced: Some(socket.relay_actors_replaced.get()),
             },
         }
     }
@@ -189,6 +200,7 @@ struct Families {
     bytes: IntCounterVec,
     datagrams: IntCounterVec,
     qad_bytes: IntCounterVec,
+    relay_tasks_replaced: IntCounterVec,
 }
 
 impl Families {
@@ -218,6 +230,14 @@ impl Families {
                 &["endpoint", "direction"],
             )
             .expect("valid metric"),
+            relay_tasks_replaced: IntCounterVec::new(
+                opts!(
+                    "iroh_relay_tasks_replaced_total",
+                    "Relay connection tasks of the process's Iroh 1.x endpoints replaced because they stopped answering",
+                ),
+                &["endpoint"],
+            )
+            .expect("valid metric"),
         }
     }
 }
@@ -245,6 +265,7 @@ impl Collector for IrohEndpointCollector {
             &self.descs.bytes,
             &self.descs.datagrams,
             &self.descs.qad_bytes,
+            &self.descs.relay_tasks_replaced,
             &self.dns_lookups,
         ]
         .into_iter()
@@ -257,6 +278,12 @@ impl Collector for IrohEndpointCollector {
         let snapshot = Families::new();
         for (role, reading) in totals {
             let role = role.as_str();
+            if let Some(replaced) = reading.relay_tasks_replaced {
+                snapshot
+                    .relay_tasks_replaced
+                    .with_label_values(&[role])
+                    .inc_by(replaced);
+            }
             for ((path, direction), bytes) in PATHS.into_iter().zip(reading.bytes) {
                 snapshot
                     .bytes
@@ -286,6 +313,7 @@ impl Collector for IrohEndpointCollector {
             snapshot.bytes,
             snapshot.datagrams,
             snapshot.qad_bytes,
+            snapshot.relay_tasks_replaced,
             self.dns_lookups.clone(),
         ]
         .iter()

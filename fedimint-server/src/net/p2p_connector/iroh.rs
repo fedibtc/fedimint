@@ -7,6 +7,7 @@ use std::net::SocketAddr;
 
 use anyhow::{Context as _, ensure};
 use async_trait::async_trait;
+use fedimint_connectors::iroh_metrics::IrohEndpointMetrics;
 use fedimint_core::PeerId;
 use fedimint_core::encoding::{Decodable, Encodable};
 use fedimint_core::envs::{FM_IROH_CONNECT_OVERRIDES_PLAIN_ENV, parse_kv_list_from_env};
@@ -23,7 +24,6 @@ use tracing::trace;
 use self::endpoint::build_iroh_endpoint;
 use super::IP2PConnector;
 use crate::net::p2p_connection::{DynP2PConnection, IP2PConnection as _};
-use fedimint_connectors::iroh_metrics::IrohEndpointMetrics;
 
 /// Parses the host and port from a url
 pub fn parse_p2p(url: &SafeUrl) -> anyhow::Result<String> {

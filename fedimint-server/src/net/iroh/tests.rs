@@ -22,26 +22,21 @@ async fn guardian_iroh_endpoints_accept_post_quantum_and_classical_clients() -> 
     use std::sync::Arc;
     use std::time::Duration;
 
-    use iroh_next::endpoint::presets::{Empty, Minimal};
+    use fedimint_connectors::iroh_metrics::IrohEndpointMetrics;
+    use iroh_next::endpoint::presets::Empty;
     use iroh_next::{Endpoint, RelayMode};
     use tokio_rustls::rustls::crypto::CryptoProvider;
     use tokio_rustls::rustls::crypto::aws_lc_rs::kx_group;
 
     use super::build_iroh_v1_endpoint;
     use crate::net::p2p_connector::{FEDIMINT_P2P_ALPN, IrohConnector};
-    use fedimint_connectors::iroh_metrics::IrohEndpointMetrics;
 
     const API_ALPN: &[u8] = b"test-api";
     let bind_addr = SocketAddr::from(([127, 0, 0, 1], 0));
 
-    // `None` is iroh's ring provider, which only offers classical groups: the
-    // key exchange of current releases.
-    let client = async |provider: Option<CryptoProvider>| {
-        let builder = match provider {
-            Some(provider) => Endpoint::builder(Empty).crypto_provider(Arc::new(provider)),
-            None => Endpoint::builder(Minimal),
-        };
-        builder
+    let client = async |provider: CryptoProvider| {
+        Endpoint::builder(Empty)
+            .crypto_provider(Arc::new(provider))
             .relay_mode(RelayMode::Disabled)
             .bind_addr(bind_addr)?
             .bind()
@@ -50,6 +45,12 @@ async fn guardian_iroh_endpoints_accept_post_quantum_and_classical_clients() -> 
     };
     let ml_kem_only = || CryptoProvider {
         kx_groups: vec![kx_group::X25519MLKEM768],
+        ..fedimint_core::rustls::crypto_provider()
+    };
+    // The key exchange of releases before ML-KEM. The groups are explicit because
+    // iroh's own provider offers ML-KEM when a crate enables its default features.
+    let classical_only = || CryptoProvider {
+        kx_groups: vec![kx_group::X25519, kx_group::SECP256R1, kx_group::SECP384R1],
         ..fedimint_core::rustls::crypto_provider()
     };
     let serve = |server: Endpoint| {
@@ -91,7 +92,8 @@ async fn guardian_iroh_endpoints_accept_post_quantum_and_classical_clients() -> 
     .endpoint;
     // A server that only offers classical groups. The classical client reaches
     // it and the ML-KEM-only client does not, so the key exchange decides.
-    let classical = Endpoint::builder(Minimal)
+    let classical = Endpoint::builder(Empty)
+        .crypto_provider(Arc::new(classical_only()))
         .relay_mode(RelayMode::Disabled)
         .bind_addr(bind_addr)?
         .alpns(vec![API_ALPN.to_vec()])
@@ -99,8 +101,8 @@ async fn guardian_iroh_endpoints_accept_post_quantum_and_classical_clients() -> 
         .await?;
     let servers = [&api, &p2p, &classical].map(|server| serve(server.clone()));
 
-    let ml_kem_client = client(Some(ml_kem_only())).await?;
-    let classical_client = client(None).await?;
+    let ml_kem_client = client(ml_kem_only()).await?;
+    let classical_client = client(classical_only()).await?;
     assert!(connects(&ml_kem_client, &api, API_ALPN).await);
     assert!(connects(&ml_kem_client, &p2p, FEDIMINT_P2P_ALPN).await);
     assert!(connects(&classical_client, &api, API_ALPN).await);

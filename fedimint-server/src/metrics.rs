@@ -6,6 +6,7 @@ pub(crate) mod jsonrpsee;
 use std::sync::LazyLock;
 use std::time::Duration;
 
+use fedimint_connectors::iroh_metrics::IrohEndpointMetrics;
 use fedimint_core::backup::ClientBackupKeyPrefix;
 use fedimint_core::db::{Database, IDatabaseTransactionOpsCoreTyped};
 use fedimint_core::task::{TaskGroup, sleep};
@@ -22,7 +23,6 @@ use fedimint_metrics::{
 use futures::StreamExt as _;
 
 use crate::consensus::api::backup_statistics_static;
-use fedimint_connectors::iroh_metrics::IrohEndpointMetrics;
 
 const BACKUP_STATS_REFRESH_INTERVAL: Duration = Duration::from_mins(1);
 

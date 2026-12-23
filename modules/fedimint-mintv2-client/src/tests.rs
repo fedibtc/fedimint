@@ -1,8 +1,19 @@
-use fedimint_client_module::module::FinalClientIface;
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use fedimint_client::module::ClientModule as _;
+use fedimint_client_module::module::{ClientContext, FinalClientIface};
+use fedimint_client_module::sm::ModuleNotifier;
+use fedimint_core::Amount;
+use fedimint_core::config::FederationId;
+use fedimint_core::core::OperationId;
 use fedimint_core::db::Database;
 use fedimint_core::db::mem_impl::MemDatabase;
+use fedimint_core::module::AmountUnit;
+use fedimint_derive_secret::DerivableSecret;
+use fedimint_mintv2_common::config::{FeeConsensus, MintClientConfig};
 
-use super::*;
+use super::MintClientModule;
 
 #[tokio::test]
 async fn fee_quote_does_not_wait_for_change_tweaks() {
@@ -26,7 +37,7 @@ async fn fee_quote_does_not_wait_for_change_tweaks() {
         tweak_receiver,
     };
     let mut dbtx = module_db.begin_transaction_nc().await;
-    let quote = tokio::time::timeout(
+    let quote = fedimint_core::runtime::timeout(
         Duration::from_secs(1),
         mint.quote_final_inputs_and_outputs(
             &mut dbtx.to_ref_nc(),

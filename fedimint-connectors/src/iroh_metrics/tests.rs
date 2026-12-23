@@ -171,6 +171,51 @@ fn keeps_what_a_dropped_endpoint_moved_without_holding_it() {
     assert_eq!(endpoints.totals()[&IrohEndpointRole::Client].bytes[2], 116);
 }
 
+/// Counted per kind of endpoint, so that a scrape of several registries has no
+/// series twice, and kept when an endpoint is dropped.
+#[test]
+fn counts_replaced_relay_tasks_per_endpoint_kind() {
+    const FAMILY: &str = "iroh_relay_tasks_replaced_total";
+    let (guardian, process) = (Registry::new(), Registry::new());
+    let guardian_metrics = IrohEndpointMetrics::register(&guardian).unwrap();
+    let process_metrics = IrohEndpointMetrics::register(&process).unwrap();
+    let add = |metrics: &IrohEndpointMetrics, role, counters| {
+        let mut endpoints = metrics.0.endpoints.lock().unwrap();
+        endpoints.live.push((role, counters));
+    };
+    let (api_socket, api_net_report, api) = v1();
+    let (client_socket, _client_net_report, client) = v1();
+    let legacy = Arc::new(iroh::metrics::MagicsockMetrics::default());
+    add(&guardian_metrics, IrohEndpointRole::Api, api);
+    add(
+        &guardian_metrics,
+        IrohEndpointRole::ApiV0,
+        Counters::V0(legacy),
+    );
+    add(&process_metrics, IrohEndpointRole::Client, client);
+    api_socket.relay_actors_replaced.inc();
+    client_socket.relay_actors_replaced.inc_by(2);
+
+    let samples = || {
+        let text = fedimint_metrics::encode(&[&guardian, &process]).unwrap();
+        let mut samples: Vec<_> = text
+            .lines()
+            .filter(|line| line.starts_with(FAMILY))
+            .map(str::to_owned)
+            .collect();
+        samples.sort();
+        samples
+    };
+    let expected = [
+        format!("{FAMILY}{{endpoint=\"api\"}} 1"),
+        format!("{FAMILY}{{endpoint=\"client\"}} 2"),
+    ];
+    assert_eq!(samples(), expected);
+
+    drop((api_socket, api_net_report));
+    assert_eq!(samples(), expected);
+}
+
 #[test]
 fn each_registry_sees_only_its_own_endpoints() {
     let first = Registry::new();

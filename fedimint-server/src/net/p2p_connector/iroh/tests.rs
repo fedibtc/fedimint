@@ -1,15 +1,15 @@
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 
+use fedimint_connectors::iroh_metrics::IrohEndpointMetrics;
 use fedimint_core::PeerId;
 use fedimint_metrics::MetricsScope;
 use fedimint_server_core::dashboard_ui::ConnectionType;
 use iroh::{NodeAddr, SecretKey};
 use iroh_next::{RelayUrl, TransportAddr};
 
-use super::endpoint::guardian_pkarr_addr_filter;
+use super::endpoint::{guardian_pkarr_addr_filter, relay_url};
 use super::{IP2PConnector, IrohConnector, endpoint_id_stable_to_next, secret_key_stable_to_next};
-use fedimint_connectors::iroh_metrics::IrohEndpointMetrics;
 
 #[test]
 fn stable_identity_converts_to_same_iroh_v1_identity() {
@@ -24,6 +24,26 @@ fn stable_identity_converts_to_same_iroh_v1_identity() {
         next_secret.public().to_string(),
         stable_secret.public().to_string()
     );
+}
+
+/// The relay URL is logged and published, so it must not keep a query, which
+/// may be an access token. Iroh dials the path, so that stays.
+#[test]
+fn relay_url_keeps_the_path_but_not_the_query() {
+    for (configured, expected) in [
+        ("https://relay.example.com", "https://relay.example.com/"),
+        (
+            "https://relay.example.com/?token=secret",
+            "https://relay.example.com/",
+        ),
+        (
+            "https://relay.example.com:8443/iroh?token=secret",
+            "https://relay.example.com:8443/iroh/",
+        ),
+    ] {
+        let configured = configured.parse().expect("test relay URL is valid");
+        assert_eq!(relay_url(configured).to_string(), expected);
+    }
 }
 
 #[test]

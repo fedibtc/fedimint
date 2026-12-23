@@ -3,12 +3,13 @@
 //! served to clients so they can render peg-in progress.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::Context;
 use bitcoin::hashes::sha256;
 use bitcoin::{Transaction, Txid};
 use fedimint_core::envs::{is_env_var_set, is_running_in_test_env};
+use fedimint_core::runtime::Instant;
 use fedimint_core::task::TaskGroup;
 use fedimint_core::util::FmtCompact as _;
 use fedimint_logging::LOG_MODULE_WALLETV2;
@@ -373,7 +374,7 @@ pub(crate) fn spawn_pending_receive_scanner(
         loop {
             let wanted = demand
                 .borrow_and_update()
-                .is_some_and(|asked| asked.elapsed() < MEMPOOL_DEMAND_WINDOW);
+                .is_some_and(|asked| Instant::now().duration_since(asked) < MEMPOOL_DEMAND_WINDOW);
             let budget = mempool_budget.filter(|_| wanted);
 
             let scan = scan_pending_receives(&btc_rpc, &pks_hash, budget, &mut cache).await;

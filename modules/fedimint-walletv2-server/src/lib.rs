@@ -16,7 +16,7 @@ mod metrics;
 mod pending;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, anyhow, bail, ensure};
 use bitcoin::absolute::LockTime;
@@ -53,6 +53,7 @@ use fedimint_core::module::{
     Amounts, ApiEndpoint, ApiVersion, CoreConsensusVersion, InputMeta, ModuleConsensusVersion,
     ModuleInit, MultiApiVersion, TransactionItemAmounts, admin_api_endpoint, public_api_endpoint,
 };
+use fedimint_core::runtime::Instant;
 #[cfg(not(target_family = "wasm"))]
 use fedimint_core::task::TaskGroup;
 use fedimint_core::task::sleep;
@@ -1082,8 +1083,10 @@ impl Wallet {
     /// period we wait for its next pass to include the mempool, for at most
     /// [`PENDING_OUTPUTS_DEMAND_WAIT`].
     async fn pending_outputs_on_demand(&self) -> PendingOutputs {
-        let previous = self.pending_demand.send_replace(Some(Instant::now()));
-        let quiet = previous.is_none_or(|asked| asked.elapsed() >= pending::MEMPOOL_DEMAND_WINDOW);
+        let now = Instant::now();
+        let previous = self.pending_demand.send_replace(Some(now));
+        let quiet = previous
+            .is_none_or(|asked| now.duration_since(asked) >= pending::MEMPOOL_DEMAND_WINDOW);
 
         if quiet && !is_env_var_set(FM_WALLETV2_DISABLE_MEMPOOL_SCAN_ENV) {
             let mut outputs = self.pending_outputs.clone();

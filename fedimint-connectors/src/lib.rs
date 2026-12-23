@@ -36,6 +36,7 @@ use crate::metrics::{CONNECTION_ATTEMPTS_TOTAL, CONNECTION_DURATION_SECONDS};
 use crate::ws::WebsocketConnector;
 
 const IROH_NEXT_PATH: &str = "/v1";
+const IROH_NEXT_FALLBACK_QUERY: &str = "fallback";
 
 const LEGACY_API_REDIRECTS: &[(&str, &str)] = &[
     (
@@ -79,17 +80,133 @@ fn legacy_api_redirects() -> BTreeMap<SafeUrl, SafeUrl> {
 /// connector from attempting Iroh 0.35 against an Iroh 1.0-only identity,
 /// avoiding both an inappropriate connection attempt and its overhead.
 pub fn iroh_next_endpoint_url(endpoint: &str) -> Result<SafeUrl, ConnectorError> {
-    let endpoint_id = iroh_next::EndpointId::from_str(endpoint).map_err(|source| {
-        ConnectorError::InvalidNodeId {
-            host: endpoint.to_owned(),
-            source: Box::new(source),
-        }
-    })?;
+    let endpoint_id = parse_iroh_id(endpoint)?;
     let url = format!("iroh://{endpoint_id}{IROH_NEXT_PATH}");
     SafeUrl::parse(&url).map_err(|source| ConnectorError::InvalidUrl {
         url,
         source: Box::new(source),
     })
+}
+
+/// Parse an advertised Iroh 1.0 endpoint ID into its API URL, keeping the
+/// guardian's Iroh 0.35 identity from `fallback` as a second route.
+///
+/// The connector dials the Iroh 1.0 endpoint first and also dials the Iroh
+/// 0.35 identity if the first has not connected within
+/// [`IROH_NEXT_FALLBACK_DELAY`]. The 0.35 identity is carried in the
+/// `fallback` query parameter, so the URL stays the single value that
+/// guardian selection, connection pools and overrides already pass around.
+///
+/// `fallback` is only used when it is a plain `iroh://<node-id>` URL; any
+/// other URL gives the same result as [`iroh_next_endpoint_url`].
+pub fn iroh_next_endpoint_url_with_fallback(
+    endpoint: &str,
+    fallback: &SafeUrl,
+) -> Result<SafeUrl, ConnectorError> {
+    let url = iroh_next_endpoint_url(endpoint)?;
+    let Some(fallback_id) = iroh_stable_node_id(fallback) else {
+        return Ok(url);
+    };
+    let mut url = url.to_unsafe();
+    url.query_pairs_mut()
+        .append_pair(IROH_NEXT_FALLBACK_QUERY, &fallback_id.to_string());
+    Ok(url.into())
+}
+
+/// `url` without the Iroh fallback query of
+/// [`iroh_next_endpoint_url_with_fallback`].
+///
+/// The connector dials the fallback in an `iroh://` URL's query, but URL
+/// encoding drops the query, so a federation id or any other encoding-based
+/// commitment does not cover it. Pass every Iroh URL taken from an
+/// unauthenticated source, such as the config one invite peer sends, through
+/// this before dialing it.
+pub fn without_iroh_fallback(url: &SafeUrl) -> SafeUrl {
+    if url.scheme() != "iroh" || url.clone().to_unsafe().query().is_none() {
+        return url.clone();
+    }
+    let mut url = url.clone().to_unsafe();
+    url.set_query(None);
+    url.into()
+}
+
+/// The Iroh 0.35 node id of a plain `iroh://<node-id>` URL.
+fn iroh_stable_node_id(url: &SafeUrl) -> Option<iroh_next::EndpointId> {
+    if url.scheme() != "iroh" || !matches!(is_iroh_next_endpoint_url(url), Ok(false)) {
+        return None;
+    }
+    iroh_next::EndpointId::from_str(url.host_str()?).ok()
+}
+
+/// The Iroh 0.35 node id carried by an advertised Iroh 1.0 URL built by
+/// [`iroh_next_endpoint_url_with_fallback`], if any.
+fn iroh_next_fallback_node_id(
+    url: &SafeUrl,
+) -> Result<Option<iroh_next::EndpointId>, ConnectorError> {
+    let mut fallback = None;
+    for (key, value) in url.clone().to_unsafe().query_pairs() {
+        if key != IROH_NEXT_FALLBACK_QUERY || fallback.is_some() {
+            return Err(ConnectorError::UnsupportedUrlQuery {
+                key: key.into_owned(),
+            });
+        }
+        fallback = Some(parse_iroh_id(&value)?);
+    }
+    Ok(fallback)
+}
+
+fn parse_iroh_id(id: &str) -> Result<iroh_next::EndpointId, ConnectorError> {
+    iroh_next::EndpointId::from_str(id).map_err(|source| ConnectorError::InvalidNodeId {
+        host: id.to_owned(),
+        source: Box::new(source),
+    })
+}
+
+/// How long the connector waits for an advertised Iroh 1.0 endpoint before it
+/// also dials the guardian's Iroh 0.35 identity.
+pub const IROH_NEXT_FALLBACK_DELAY: Duration = Duration::from_secs(5);
+
+/// Which Iroh stack(s) a guardian API URL is dialed over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IrohRoute {
+    /// Plain `iroh://<node-id>`: dialed over both stacks at once, since a
+    /// guardian may serve either under its plain API identity.
+    Stable(iroh_next::EndpointId),
+    /// `iroh://<endpoint-id>/v1[?fallback=<node-id>]`: an advertised Iroh 1.0
+    /// endpoint, with the guardian's 0.35 identity as fallback if known.
+    Next {
+        endpoint: iroh_next::EndpointId,
+        fallback: Option<iroh_next::EndpointId>,
+    },
+}
+
+impl IrohRoute {
+    fn from_url(url: &SafeUrl) -> Result<Self, ConnectorError> {
+        if url.scheme() != "iroh" {
+            return Err(ConnectorError::UnsupportedScheme {
+                scheme: url.scheme().to_owned(),
+            });
+        }
+        let id = parse_iroh_id(url.host_str().ok_or_else(|| ConnectorError::MissingHost {
+            url: url.to_owned(),
+        })?)?;
+        if is_iroh_next_endpoint_url(url)? {
+            Ok(Self::Next {
+                endpoint: id,
+                fallback: iroh_next_fallback_node_id(url)?,
+            })
+        } else {
+            Ok(Self::Stable(id))
+        }
+    }
+
+    /// The Iroh 0.35 identity this route can dial, if any.
+    fn stable_id(self) -> Option<iroh_next::EndpointId> {
+        match self {
+            Self::Stable(id) => Some(id),
+            Self::Next { fallback, .. } => fallback,
+        }
+    }
 }
 
 fn is_iroh_next_endpoint_url(url: &SafeUrl) -> Result<bool, ConnectorError> {
@@ -512,6 +629,18 @@ impl ConnectorRegistry {
         self.inner.initialized.wait().await;
     }
 
+    /// The connectivity override for a guardian `url`, if one is configured.
+    ///
+    /// Overrides are keyed by the URL without the internal Iroh fallback
+    /// query, and an Iroh-to-Iroh override keeps the `/v1` marker but not the
+    /// fallback, which would dial the guardian the override replaces.
+    fn guardian_override(&self, url: &SafeUrl) -> Option<SafeUrl> {
+        self.inner
+            .connection_overrides
+            .get(&without_iroh_fallback(url))
+            .map(|replacement| preserve_iroh_next_marker(url, replacement))
+    }
+
     /// Connect to a given `url` using matching [`Connector`]
     ///
     /// This is the main function consumed by the downstream use for making
@@ -528,11 +657,7 @@ impl ConnectorRegistry {
         );
         let _ = self.inner.initialized.set(());
 
-        let replacement = self
-            .inner
-            .connection_overrides
-            .get(url)
-            .map(|replacement| preserve_iroh_next_marker(url, replacement));
+        let replacement = self.guardian_override(url);
         let url = match replacement.as_ref() {
             Some(replacement) => {
                 trace!(
@@ -669,10 +794,8 @@ impl ConnectorRegistry {
     /// is registered, or if the matching connector has not been initialized
     /// yet (i.e. no connection attempt has been made).
     pub fn connectivity(&self, url: &SafeUrl) -> Connectivity {
-        let url = match self.inner.connection_overrides.get(url) {
-            Some(replacement) => replacement,
-            None => url,
-        };
+        let replacement = self.guardian_override(url);
+        let url = replacement.as_ref().unwrap_or(url);
 
         let Some((_, connector_cell)) = self.inner.connectors_lazy.get(url.scheme()) else {
             return Connectivity::Unknown;
@@ -691,10 +814,8 @@ impl ConnectorRegistry {
         url: &SafeUrl,
         path_timeout: Duration,
     ) -> ServerResult<Option<IrohPeerInfo>> {
-        let url = match self.inner.connection_overrides.get(url) {
-            Some(replacement) => replacement,
-            None => url,
-        };
+        let replacement = self.guardian_override(url);
+        let url = replacement.as_ref().unwrap_or(url);
 
         let Some((init_fn, connector_cell)) = self.inner.connectors_lazy.get(url.scheme()) else {
             return Ok(None);
