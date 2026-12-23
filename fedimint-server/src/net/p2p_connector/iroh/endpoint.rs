@@ -46,7 +46,11 @@ pub(super) const P2P_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(30);
 /// differently: before 1.5 it dialed the relay at `/relay` whatever path the
 /// URL had and kept its query, while 1.5 keeps the path, appends `relay` to it
 /// and drops the query.
-fn relay_url(url: SafeUrl) -> RelayUrl {
+///
+/// The query is removed here already. Iroh would not send it to the relay, but
+/// it would log it and publish it in the guardian's address record, and it may
+/// be an access token.
+pub(super) fn relay_url(url: SafeUrl) -> RelayUrl {
     // We only log the host, since the rest of the URL may carry credentials.
     let host = url.host_str().unwrap_or_default().to_owned();
 
@@ -65,8 +69,9 @@ fn relay_url(url: SafeUrl) -> RelayUrl {
         warn!(
             target: LOG_NET_IROH,
             %host,
-            "Iroh relay URL has a query, which Iroh 1.5 does not send to the relay"
+            "Iroh relay URL has a query, which is ignored: Iroh 1.5 does not send it to the relay"
         );
+        url.set_query(None);
     }
 
     // RelayUrl adds a missing trailing slash itself but logs the complete URL

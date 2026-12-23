@@ -37,7 +37,9 @@ Configure relays by their origin, such as `https://relay.example`. From Iroh
   reached at `/iroh/relay` and `/iroh/ping` by upgraded guardians but at
   `/relay` and `/ping` by guardians that are not upgraded yet.
 - From 1.5 on the URL's query is no longer sent to the relay, so a relay that
-  authenticates guardians through a query parameter rejects them.
+  authenticates guardians through a query parameter rejects them. Guardians
+  ignore the query altogether: it is neither logged nor published, and two
+  configured URLs that differ only in their query are one relay.
 
 A relay that is the guardians' only route can stall consensus or setup if it
 stops accepting them, so prepare an affected relay **before** upgrading any
@@ -66,7 +68,8 @@ guardian:
   restriction in place that does not depend on the query, such as an IP
   allowlist, **before** removing the token requirement. Check both that your
   guardians connect without the query and that other clients are still denied.
-  If you cannot check both, postpone the upgrade.
+  If you cannot check both, postpone the upgrade. Before 1.5 the query was part
+  of the relay address a guardian publishes, so treat a token in it as public.
 
 A direct connection, an already open connection or another relay can hide a
 broken setting, so check the relay itself, for example in its logs. Guardians
