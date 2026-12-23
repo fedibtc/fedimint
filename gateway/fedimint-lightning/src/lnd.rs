@@ -1623,6 +1623,7 @@ impl ILnRpcClient for GatewayLndClient {
             address,
             amount,
             fee_rate_sats_per_vbyte,
+            ..
         }: SendOnchainRequest,
     ) -> Result<SendOnchainResponse, LightningRpcError> {
         #[allow(deprecated)]
@@ -1653,7 +1654,16 @@ impl ILnRpcClient for GatewayLndClient {
             },
         };
 
-        match self.connect().await?.lightning().send_coins(request).await {
+        let mut client =
+            self.connect()
+                .await
+                .map_err(|e| LightningRpcError::OnchainSendRefused {
+                    failure_reason: e.to_string(),
+                })?;
+
+        // From here on an error does not say whether LND broadcast the
+        // transaction: the connection can drop after it did.
+        match client.lightning().send_coins(request).await {
             Ok(res) => Ok(SendOnchainResponse {
                 txid: res.into_inner().txid,
             }),

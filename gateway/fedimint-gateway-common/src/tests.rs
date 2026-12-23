@@ -1,4 +1,6 @@
-use super::{ConnectPeerRequest, GatewayBalances, NodeAddress};
+use super::{
+    ConnectPeerRequest, GatewayBalances, NodeAddress, SendOnchainOutcome, SendOnchainRequest,
+};
 
 const NODE_PUBKEY: &str = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
 
@@ -95,4 +97,46 @@ fn gateway_balances_spendable_onchain_is_optional() {
     }))
     .expect("balances with the spendable field");
     assert_eq!(current.spendable_onchain_balance_sats, Some(40_000));
+}
+
+#[test]
+fn onchain_send_outcomes_keep_the_bare_txid_for_older_peers() {
+    let txid = "ab".repeat(32);
+
+    // What gateways answered before refusals were reported
+    let sent: SendOnchainOutcome =
+        serde_json::from_value(serde_json::json!(txid)).expect("a bare txid decodes");
+    assert_eq!(
+        sent,
+        SendOnchainOutcome::Sent(txid.parse().expect("valid txid"))
+    );
+    assert_eq!(serde_json::to_value(&sent).expect("serializes"), txid);
+
+    let refused = SendOnchainOutcome::Refused {
+        refused: "insufficient funds".to_owned(),
+    };
+    let json = serde_json::to_value(&refused).expect("serializes");
+    assert_eq!(json, serde_json::json!({ "refused": "insufficient funds" }));
+    assert_eq!(
+        serde_json::from_value::<SendOnchainOutcome>(json).expect("deserializes"),
+        refused
+    );
+
+    // An answer that says both proves neither
+    serde_json::from_value::<SendOnchainOutcome>(serde_json::json!({
+        "txid": txid,
+        "refused": "insufficient funds"
+    }))
+    .expect_err("a contradictory answer is no refusal");
+}
+
+#[test]
+fn onchain_send_requests_do_not_ask_for_refusals_by_default() {
+    let request: SendOnchainRequest = serde_json::from_value(serde_json::json!({
+        "address": "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080",
+        "amount": 1000,
+        "fee_rate_sats_per_vbyte": 1
+    }))
+    .expect("requests from older clients decode");
+    assert!(!request.report_refusal);
 }
