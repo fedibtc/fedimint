@@ -398,21 +398,16 @@ async fn iroh_next_client_offers_post_quantum_key_exchange() {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use iroh_next::endpoint::presets::{Empty, Minimal};
+    use iroh_next::endpoint::presets::Empty;
     use iroh_next::{Endpoint, RelayMode};
     use tokio_rustls::rustls::crypto::CryptoProvider;
     use tokio_rustls::rustls::crypto::aws_lc_rs::kx_group;
 
     const ALPN: &[u8] = b"test-api";
 
-    // `None` is iroh's ring provider, which only offers classical groups: the
-    // key exchange of current guardian releases.
-    let server = async |provider: Option<CryptoProvider>| {
-        let builder = match provider {
-            Some(provider) => Endpoint::builder(Empty).crypto_provider(Arc::new(provider)),
-            None => Endpoint::builder(Minimal),
-        };
-        let server = builder
+    let server = async |provider: CryptoProvider| {
+        let server = Endpoint::builder(Empty)
+            .crypto_provider(Arc::new(provider))
             .relay_mode(RelayMode::Disabled)
             .bind_addr(SocketAddr::from(([127, 0, 0, 1], 0)))
             .expect("valid bind address")
@@ -432,12 +427,18 @@ async fn iroh_next_client_offers_post_quantum_key_exchange() {
         });
         (server, task)
     };
-    let (ml_kem_only, ml_kem_task) = server(Some(CryptoProvider {
+    let (ml_kem_only, ml_kem_task) = server(CryptoProvider {
         kx_groups: vec![kx_group::X25519MLKEM768],
         ..fedimint_core::rustls::crypto_provider()
-    }))
+    })
     .await;
-    let (classical, classical_task) = server(None).await;
+    // The groups are explicit because iroh's own provider offers ML-KEM when a
+    // crate enables its default features.
+    let (classical, classical_task) = server(CryptoProvider {
+        kx_groups: vec![kx_group::X25519, kx_group::SECP256R1, kx_group::SECP384R1],
+        ..fedimint_core::rustls::crypto_provider()
+    })
+    .await;
 
     let connector = IrohConnector::new_no_overrides(
         None,

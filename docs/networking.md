@@ -27,10 +27,8 @@ unset, guardian P2P uses the Fedimint-operated Iroh 1.x relays; an explicit list
 overrides that default. `FM_IROH_RELAYS_ENABLE=0` disables relays regardless of
 the list. Do not configure a 0.35-only relay as an Iroh 1.x P2P relay.
 
-Configure relays by their origin, such as `https://relay.example`. This version
-uses Iroh 1.4, which dials a relay at `/relay` whatever path its URL has. From
-Iroh 1.5 on, guardians dial a configured relay URL differently, so prepare the
-relays below before upgrading to a version that uses it:
+Configure relays by their origin, such as `https://relay.example`. From Iroh
+1.5 on, guardians dial a configured relay URL differently than before:
 
 - Before 1.5 a guardian dialed the relay at `/relay` and probed it at `/ping`
   whatever path the configured URL had; from 1.5 on it keeps the path and

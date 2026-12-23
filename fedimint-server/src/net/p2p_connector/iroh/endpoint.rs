@@ -42,14 +42,10 @@ pub(super) const P2P_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// 0.12's, see [`P2P_IDLE_TIMEOUT`].
 pub(super) const P2P_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(30);
 
-/// Converts a configured relay URL, warning about what Iroh 1.5 and later dial
-/// differently: before 1.5 it dials the relay at `/relay` whatever path the
-/// URL has and keeps its query, while 1.5 keeps the path, appends `relay` to it
+/// Converts a configured relay URL, warning about what Iroh 1.5 dials
+/// differently: before 1.5 it dialed the relay at `/relay` whatever path the
+/// URL had and kept its query, while 1.5 keeps the path, appends `relay` to it
 /// and drops the query.
-///
-/// The URL itself is passed on unchanged. Iroh identifies a relay by its URL,
-/// so rewriting it would give one relay two names among guardians that run
-/// different versions.
 fn relay_url(url: SafeUrl) -> RelayUrl {
     // We only log the host, since the rest of the URL may carry credentials.
     let host = url.host_str().unwrap_or_default().to_owned();
@@ -58,19 +54,27 @@ fn relay_url(url: SafeUrl) -> RelayUrl {
         warn!(
             target: LOG_NET_IROH,
             %host,
-            "Iroh relay URL has a path, which Iroh 1.5 will keep and append `relay` to; \
+            "Iroh relay URL has a path, which Iroh 1.5 keeps and appends `relay` to; \
              configure the relay's origin if it is served at `/relay`"
         );
     }
 
-    let url = url.to_unsafe();
+    let mut url = url.to_unsafe();
 
     if url.query().is_some() {
         warn!(
             target: LOG_NET_IROH,
             %host,
-            "Iroh relay URL has a query, which Iroh 1.5 will not send to the relay"
+            "Iroh relay URL has a query, which Iroh 1.5 does not send to the relay"
         );
+    }
+
+    // RelayUrl adds a missing trailing slash itself but logs the complete URL
+    // when doing so, hence we add it here.
+    if !url.cannot_be_a_base() && !url.path().ends_with('/') {
+        let path = format!("{}/", url.path());
+
+        url.set_path(&path);
     }
 
     RelayUrl::from(url)
