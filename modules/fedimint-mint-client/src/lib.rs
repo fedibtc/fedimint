@@ -266,18 +266,16 @@ async fn fetch_recovery_slice_hash_logged(
     pin_mut!(fetch);
     let mut waited = Duration::ZERO;
     loop {
-        match runtime::timeout(WARN_INTERVAL, &mut fetch).await {
-            Ok(hash) => return hash,
-            Err(..) => {
-                waited += WARN_INTERVAL;
-                warn!(
-                    target: LOG_CLIENT_MODULE_MINT,
-                    start, end,
-                    waited_secs = waited.as_secs(),
-                    "Mint recovery slice hash is still pending"
-                );
-            }
+        if let Ok(hash) = runtime::timeout(WARN_INTERVAL, &mut fetch).await {
+            return hash;
         }
+        waited += WARN_INTERVAL;
+        warn!(
+            target: LOG_CLIENT_MODULE_MINT,
+            start, end,
+            waited_secs = waited.as_secs(),
+            "Mint recovery slice hash is still pending"
+        );
     }
 }
 
