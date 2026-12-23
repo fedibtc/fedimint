@@ -3,15 +3,22 @@ use std::time::Duration;
 
 use fedimint_core::PeerId;
 use fedimint_core::config::{ClientConfig, FederationId, GlobalClientConfig, PeerUrl};
+use fedimint_core::encoding::{Decodable as _, Encodable as _};
+use fedimint_core::invite_code::InviteCode;
 use fedimint_core::module::CORE_CONSENSUS_VERSION;
+use fedimint_core::module::registry::ModuleDecoderRegistry;
 use fedimint_core::net::guardian_metadata::GuardianMetadata;
 use fedimint_core::secp256k1::{self, Keypair, PublicKey, SECP256K1};
 use fedimint_core::util::SafeUrl;
 
 use super::{
-    guardian_api_url, guardian_urls_from_metadata, invite_peer_api_endpoints,
+    guardian_api_url, guardian_urls_from_metadata, invite_api_urls, invite_peer_api_endpoints,
     verify_guardian_metadata,
 };
+
+/// These run guardians on local sockets.
+#[cfg(not(target_family = "wasm"))]
+mod download;
 
 const STABLE_ENDPOINT_ID: &str = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
 const NEXT_ENDPOINT_ID: &str = "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c";
@@ -289,5 +296,30 @@ fn invite_peer_cannot_add_an_iroh_fallback() {
     assert_eq!(
         invite_peer_api_endpoints(forged, federation_id).expect("the id matches"),
         agreed.global.api_endpoints
+    );
+}
+
+/// The same for an invite that carries the query: it is dropped before the
+/// first dial.
+#[test]
+fn invite_cannot_add_an_iroh_fallback() {
+    let peer = PeerId::from(0);
+    let forged = format!("iroh://{NEXT_ENDPOINT_ID}/v1?fallback={STABLE_ENDPOINT_ID}");
+    // `InviteCode` leaves the query out when it encodes a URL, so the bytes are
+    // put together here.
+    let api = (forged.clone(), peer).consensus_encode_to_vec();
+    let federation_id = FederationId::dummy().consensus_encode_to_vec();
+    let bytes = (2u64, (0u64, api), (1u64, federation_id)).consensus_encode_to_vec();
+    let invite = InviteCode::consensus_decode_whole(&bytes, &ModuleDecoderRegistry::default())
+        .expect("valid invite code");
+    assert_eq!(
+        invite.url().to_unsafe().as_str(),
+        forged,
+        "the invite keeps the query"
+    );
+
+    assert_eq!(
+        invite_api_urls(&invite),
+        BTreeMap::from([(peer, url(&format!("iroh://{NEXT_ENDPOINT_ID}/v1")))])
     );
 }
