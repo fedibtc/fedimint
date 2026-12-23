@@ -1623,6 +1623,7 @@ impl ILnRpcClient for GatewayLndClient {
             address,
             amount,
             fee_rate_sats_per_vbyte,
+            ..
         }: SendOnchainRequest,
     ) -> Result<SendOnchainResponse, LightningRpcError> {
         #[allow(deprecated)]
@@ -1653,7 +1654,16 @@ impl ILnRpcClient for GatewayLndClient {
             },
         };
 
-        match self.connect().await?.lightning().send_coins(request).await {
+        let mut client =
+            self.connect()
+                .await
+                .map_err(|e| LightningRpcError::OnchainSendRefused {
+                    failure_reason: e.to_string(),
+                })?;
+
+        // From here on an error does not say whether LND broadcast the
+        // transaction: the connection can drop after it did.
+        match client.lightning().send_coins(request).await {
             Ok(res) => Ok(SendOnchainResponse {
                 txid: res.into_inner().txid,
             }),
@@ -2134,6 +2144,12 @@ impl ILnRpcClient for GatewayLndClient {
             onchain_balance_sats: (wallet_balance_response.total_balance
                 + wallet_balance_response.reserved_balance_anchor_chan)
                 as u64,
+            // `send_onchain` spends unconfirmed outputs, and LND refuses a send
+            // that would leave less than the anchor-channel reserve.
+            spendable_onchain_balance_sats: wallet_balance_response
+                .total_balance
+                .saturating_sub(wallet_balance_response.reserved_balance_anchor_chan)
+                .max(0) as u64,
             lightning_balance_msats,
             inbound_lightning_liquidity_msats,
         })

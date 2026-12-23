@@ -91,6 +91,10 @@ pub enum LightningRpcError {
     // persisted in gateway client state machines: only append new variants.
     #[error("HTLC completion cannot reach the requested outcome: {failure_reason}")]
     HtlcCompletionRejected { failure_reason: String },
+    /// Only for failures after which the transaction is certain not to have
+    /// been broadcast. Anything less certain is `FailedToWithdrawOnchain`.
+    #[error("Refused to send funds on-chain: {failure_reason}")]
+    OnchainSendRefused { failure_reason: String },
 }
 
 /// Represents an active connection to the lightning node.
@@ -526,6 +530,10 @@ pub struct ListChannelsResponse {
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct GetBalancesResponse {
     pub onchain_balance_sats: u64,
+    /// The part of the on-chain balance that `send_onchain` can spend now.
+    /// The fee of a send also comes out of it, so it is not the largest
+    /// amount a recipient can receive.
+    pub spendable_onchain_balance_sats: u64,
     pub lightning_balance_msats: u64,
     pub inbound_lightning_liquidity_msats: u64,
 }
