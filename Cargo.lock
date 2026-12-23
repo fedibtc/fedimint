@@ -6569,7 +6569,7 @@ dependencies = [
 [[package]]
 name = "iroh"
 version = "1.7.0"
-source = "git+https://github.com/fedibtc/iroh?rev=3a76c51bdc6f49caf77d4b719ef70b69757d889a#3a76c51bdc6f49caf77d4b719ef70b69757d889a"
+source = "git+https://github.com/fedibtc/iroh?rev=c15d966e54743eefdc742ff42df9663c2323fc6f#c15d966e54743eefdc742ff42df9663c2323fc6f"
 dependencies = [
  "backon",
  "blake3",
@@ -6634,7 +6634,7 @@ dependencies = [
 [[package]]
 name = "iroh-base"
 version = "1.7.0"
-source = "git+https://github.com/fedibtc/iroh?rev=3a76c51bdc6f49caf77d4b719ef70b69757d889a#3a76c51bdc6f49caf77d4b719ef70b69757d889a"
+source = "git+https://github.com/fedibtc/iroh?rev=c15d966e54743eefdc742ff42df9663c2323fc6f#c15d966e54743eefdc742ff42df9663c2323fc6f"
 dependencies = [
  "curve25519-dalek 5.0.0",
  "data-encoding",
@@ -6653,7 +6653,7 @@ dependencies = [
 [[package]]
 name = "iroh-dns"
 version = "1.7.0"
-source = "git+https://github.com/fedibtc/iroh?rev=3a76c51bdc6f49caf77d4b719ef70b69757d889a#3a76c51bdc6f49caf77d4b719ef70b69757d889a"
+source = "git+https://github.com/fedibtc/iroh?rev=c15d966e54743eefdc742ff42df9663c2323fc6f#c15d966e54743eefdc742ff42df9663c2323fc6f"
 dependencies = [
  "arc-swap",
  "cfg_aliases",
@@ -6909,7 +6909,7 @@ dependencies = [
 [[package]]
 name = "iroh-relay"
 version = "1.7.0"
-source = "git+https://github.com/fedibtc/iroh?rev=3a76c51bdc6f49caf77d4b719ef70b69757d889a#3a76c51bdc6f49caf77d4b719ef70b69757d889a"
+source = "git+https://github.com/fedibtc/iroh?rev=c15d966e54743eefdc742ff42df9663c2323fc6f#c15d966e54743eefdc742ff42df9663c2323fc6f"
 dependencies = [
  "blake3",
  "bytes",
