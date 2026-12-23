@@ -424,6 +424,11 @@ debug = false
 lto = "thin"
 
 [patch.crates-io]
+# Fedi: ldk-node 0.7.1 whose wallet knows its own on-chain sends right away, so
+# that a second send before the next chain sync doesn't spend the same inputs.
+# From fedibtc/ldk-node `fedi/ldk-node-0.7.1-onchain-sends`. Drop it with an
+# ldk-node release that has lightningdevkit/ldk-node commit 381ee4c2c.
+fedimint-ldk-node = { git = "https://github.com/fedibtc/ldk-node", rev = "07b1d283d30d707c02938f278346733247fed76b" }
 # Fedi: iroh-fedimint from fedibtc/iroh `fedi/iroh-fedimint-0.35-fedi3`,
 # unifying `fedi/iroh-fedimint-0.35-fedi2` (magicsock empty net_report deadlock
 # fix, rtt-actor closed-connection leak fix, `Endpoint::create_server_config`)
