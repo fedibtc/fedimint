@@ -32,6 +32,51 @@ impl IGuardianConnection for TestConnection {
 }
 
 #[tokio::test]
+async fn http_gateway_connection_is_cached_but_does_not_outlive_the_pool() {
+    use std::time::Duration;
+
+    use fedimint_core::runtime::timeout;
+
+    for url in ["http://gateway.example/", "https://gateway.example/"] {
+        let registry = ConnectorRegistry::build_from_client_defaults().bind().await;
+        let pool = super::ConnectionPool::new(registry);
+        let url: SafeUrl = url.parse().unwrap();
+        // Creating the real HTTP wrapper needs no server until the first request.
+        let create = |url, _, registry: ConnectorRegistry| async move {
+            Ok(registry.connect_gateway(&url).await.unwrap())
+        };
+        let first = pool
+            .get_or_create_connection(&url, None, create)
+            .await
+            .unwrap();
+        let other = pool.clone();
+        let active = pool.get_active_connection_receiver();
+        assert!(active.borrow().contains(&url));
+        assert!(first.is_connected());
+        let weak = Arc::downgrade(&first);
+        drop(first);
+
+        drop(pool);
+        let cached = other
+            .get_or_create_connection(&url, None, create)
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&cached, &weak.upgrade().unwrap()));
+        drop(cached);
+        drop(other);
+        assert!(active.has_changed().is_err(), "pool sender still alive");
+        // The spawned task may still have to run to release its connection.
+        timeout(Duration::from_secs(1), async {
+            while weak.upgrade().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("disconnect watcher retained the gateway connection");
+    }
+}
+
+#[tokio::test]
 async fn shared_pool_single_flights_and_reconnects_by_full_url() {
     let registry = ConnectorRegistry::build_from_server_defaults().bind().await;
     let first_pool = registry.guardian_connection_pool(None);
@@ -60,7 +105,17 @@ async fn shared_pool_single_flights_and_reconnects_by_full_url() {
     assert!(Arc::ptr_eq(&first, &second.unwrap()));
     assert_eq!(connections.lock().unwrap().len(), 1);
 
+    let mut active = second_pool.get_active_connection_receiver();
+    assert!(active.borrow().contains(&url));
     connections.lock().unwrap()[0].connected.send_replace(false);
+    // Without any further request, the watcher must remove this connection.
+    fedimint_core::runtime::timeout(
+        std::time::Duration::from_secs(1),
+        active.wait_for(|urls| urls.is_empty()),
+    )
+    .await
+    .expect("no disconnect notification")
+    .expect("the pool is still alive");
     let (replacement, same_replacement) = tokio::join!(
         first_pool.get_or_create_connection(&url, None, create.clone()),
         second_pool.get_or_create_connection(&url, None, create.clone()),
