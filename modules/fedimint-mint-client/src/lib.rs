@@ -183,6 +183,7 @@ async fn download_slice_with_hash(
 ) -> Vec<RecoveryItem> {
     const TIMEOUT: Duration = Duration::from_secs(30);
 
+    let mut failures = RecoverySliceFailureLog::default();
     loop {
         let peer = peer_selector.choose_peer();
         let start_time = fedimint_core::time::now();
@@ -199,12 +200,82 @@ async fn download_slice_with_hash(
                     return data;
                 }
 
+                failures.record(peer, start, end, "hash_mismatch");
                 peer_selector.remove(peer);
             }
-            Ok(Err(..)) | Err(..) => {
+            Ok(Err(err)) => {
+                // Only a fixed category: the error chain can carry the
+                // serving peer's remote error text.
+                let reason = match err {
+                    error::FetchRecoverySliceError::Peer(_) => "peer_error",
+                    error::FetchRecoverySliceError::Decode(_) => "decode_error",
+                };
+                failures.record(peer, start, end, reason);
+                peer_selector.report(peer, TIMEOUT);
+            }
+            Err(..) => {
+                failures.record(peer, start, end, "timeout");
                 peer_selector.report(peer, TIMEOUT);
             }
         }
+    }
+}
+
+/// Warns about failed attempts to download one recovery slice, at most once
+/// per [`Self::WARN_INTERVAL`], counting the failures in between.
+#[derive(Default)]
+struct RecoverySliceFailureLog {
+    failures: u64,
+    last_warn: Option<std::time::SystemTime>,
+}
+
+impl RecoverySliceFailureLog {
+    const WARN_INTERVAL: Duration = Duration::from_secs(60);
+
+    fn record(&mut self, peer: PeerId, start: u64, end: u64, reason: &'static str) {
+        self.failures += 1;
+        let now = fedimint_core::time::now();
+        let due = self.last_warn.is_none_or(|last| {
+            now.duration_since(last).unwrap_or(Duration::ZERO) >= Self::WARN_INTERVAL
+        });
+        if !due {
+            return;
+        }
+        self.last_warn = Some(now);
+        warn!(
+            target: LOG_CLIENT_MODULE_MINT,
+            %peer, start, end, reason,
+            failures = self.failures,
+            "Mint recovery slice download failed, retrying"
+        );
+    }
+}
+
+/// Fetches a slice's consensus hash, warning while it stays pending.
+///
+/// The fetch retries until a threshold of peers agree and logs nothing on
+/// the way, so a recovery that waits here would otherwise stall silently.
+async fn fetch_recovery_slice_hash_logged(
+    module_api: DynModuleApi,
+    start: u64,
+    end: u64,
+) -> sha256::Hash {
+    const WARN_INTERVAL: Duration = Duration::from_secs(60);
+
+    let fetch = module_api.fetch_recovery_slice_hash(start, end);
+    pin_mut!(fetch);
+    let mut waited = Duration::ZERO;
+    loop {
+        if let Ok(hash) = runtime::timeout(WARN_INTERVAL, &mut fetch).await {
+            return hash;
+        }
+        waited += WARN_INTERVAL;
+        warn!(
+            target: LOG_CLIENT_MODULE_MINT,
+            start, end,
+            waited_secs = waited.as_secs(),
+            "Mint recovery slice hash is still pending"
+        );
     }
 }
 
@@ -632,7 +703,13 @@ impl MintClientInit {
             let api = args.module_api().clone();
             let end = std::cmp::min(start + SLICE_SIZE, state.total_items);
 
-            async move { (start, end, api.fetch_recovery_slice_hash(start, end).await) }
+            async move {
+                (
+                    start,
+                    end,
+                    fetch_recovery_slice_hash_logged(api, start, end).await,
+                )
+            }
         })
         .buffered(PARALLEL_HASH_REQUESTS)
         .map(move |(start, end, hash)| {
