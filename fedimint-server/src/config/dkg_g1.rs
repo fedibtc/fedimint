@@ -169,6 +169,23 @@ pub async fn run_dkg_g1(
                 _ => bail!("Received unexpected message during DKG G1: {message:?}"),
             };
 
+            // The local formation test kills one child after a real DKG message.
+            if std::env::var_os("MG_E2E_LOCAL_IROH").is_some()
+                && identity == PeerId::from(0)
+                && let Some(path) = std::env::var_os("MG_E2E_DKG_PAUSE")
+            {
+                let path = std::path::PathBuf::from(path);
+                if path.exists() {
+                    fedimint_core::util::write_overwrite(
+                        path.with_extension("received"),
+                        b"G1 message received",
+                    )?;
+                    while path.exists() {
+                        fedimint_core::runtime::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                }
+            }
+
             match dkg.step(peer, message)? {
                 DkgStepG1::Broadcast(message) => {
                     connections.send(Recipient::Everyone, P2PMessage::DkgG1(message));
