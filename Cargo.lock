@@ -6573,7 +6573,7 @@ dependencies = [
 [[package]]
 name = "iroh"
 version = "1.7.0"
-source = "git+https://github.com/fedibtc/iroh?rev=f380dc3509b494239a5b2ac2a27c3ed57810e2af#f380dc3509b494239a5b2ac2a27c3ed57810e2af"
+source = "git+https://github.com/fedibtc/iroh?rev=2fe3f4747107fe8cd9b5bbaa370f4664247b38fa#2fe3f4747107fe8cd9b5bbaa370f4664247b38fa"
 dependencies = [
  "backon",
  "blake3",
@@ -6638,7 +6638,7 @@ dependencies = [
 [[package]]
 name = "iroh-base"
 version = "1.7.0"
-source = "git+https://github.com/fedibtc/iroh?rev=f380dc3509b494239a5b2ac2a27c3ed57810e2af#f380dc3509b494239a5b2ac2a27c3ed57810e2af"
+source = "git+https://github.com/fedibtc/iroh?rev=2fe3f4747107fe8cd9b5bbaa370f4664247b38fa#2fe3f4747107fe8cd9b5bbaa370f4664247b38fa"
 dependencies = [
  "curve25519-dalek 5.0.0",
  "data-encoding",
@@ -6657,7 +6657,7 @@ dependencies = [
 [[package]]
 name = "iroh-dns"
 version = "1.7.0"
-source = "git+https://github.com/fedibtc/iroh?rev=f380dc3509b494239a5b2ac2a27c3ed57810e2af#f380dc3509b494239a5b2ac2a27c3ed57810e2af"
+source = "git+https://github.com/fedibtc/iroh?rev=2fe3f4747107fe8cd9b5bbaa370f4664247b38fa#2fe3f4747107fe8cd9b5bbaa370f4664247b38fa"
 dependencies = [
  "arc-swap",
  "cfg_aliases",
@@ -6913,7 +6913,7 @@ dependencies = [
 [[package]]
 name = "iroh-relay"
 version = "1.7.0"
-source = "git+https://github.com/fedibtc/iroh?rev=f380dc3509b494239a5b2ac2a27c3ed57810e2af#f380dc3509b494239a5b2ac2a27c3ed57810e2af"
+source = "git+https://github.com/fedibtc/iroh?rev=2fe3f4747107fe8cd9b5bbaa370f4664247b38fa#2fe3f4747107fe8cd9b5bbaa370f4664247b38fa"
 dependencies = [
  "blake3",
  "bytes",
@@ -8479,8 +8479,7 @@ dependencies = [
 [[package]]
 name = "noq-proto"
 version = "1.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "554fa94a7dd9ef63d7b2dbf7d851466945d4ee6a0f76f512dba1f3a406d2a872"
+source = "git+https://github.com/fedibtc/iroh?rev=2fe3f4747107fe8cd9b5bbaa370f4664247b38fa#2fe3f4747107fe8cd9b5bbaa370f4664247b38fa"
 dependencies = [
  "aes-gcm",
  "bytes",
