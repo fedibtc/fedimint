@@ -27,6 +27,7 @@ use fedimint_mintv2_server::MintInit;
 use fedimint_testing::federation::FederationTest;
 use fedimint_testing::fixtures::Fixtures;
 use futures::StreamExt;
+use futures::future::try_join_all;
 use serde_json::Value;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -759,6 +760,47 @@ async fn send_without_funds_reports_insufficient_balance() -> anyhow::Result<()>
             .map(|(_operation_id, ecash)| ecash.amount()),
         Err(SendECashError::InsufficientBalance)
     );
+
+    Ok(())
+}
+
+/// Issues ecash in `n` transactions built from the same wallet state. Each adds
+/// the notes that state lacks, so the wallet ends up with many surplus notes.
+async fn issue_ecash_at_once(client: &ClientHandleArc, n: usize) -> anyhow::Result<()> {
+    try_join_all((0..n).map(|_| issue_ecash(client, Amount::from_sats(1_000)))).await?;
+    Ok(())
+}
+
+async fn note_count(client: &ClientHandleArc) -> anyhow::Result<u64> {
+    Ok(client
+        .get_first_module::<MintClientModule>()?
+        .get_count_by_denomination()
+        .await
+        .into_values()
+        .sum())
+}
+
+/// A wallet with hundreds of surplus notes consolidates them over several
+/// transactions, instead of building one the federation does not accept.
+#[tokio::test(flavor = "multi_thread")]
+async fn wallet_with_many_surplus_notes_stays_usable() -> anyhow::Result<()> {
+    let fixtures = fixtures();
+    let fed = fixtures.new_fed_not_degraded().await;
+    let client = fed.new_client().await;
+
+    issue_ecash_at_once(&client, 20).await?;
+    let mut notes = note_count(&client).await?;
+    assert!(notes > 500, "Only {notes} notes");
+
+    for _ in 0..5 {
+        let balance = client.get_balance_for_btc().await?;
+        issue_ecash(&client, Amount::from_sats(10_000)).await?;
+
+        assert!(client.get_balance_for_btc().await? > balance + Amount::from_sats(9_900));
+        let notes_after = note_count(&client).await?;
+        assert!(notes_after < notes, "{notes_after} >= {notes}");
+        notes = notes_after;
+    }
 
     Ok(())
 }
