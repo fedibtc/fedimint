@@ -207,15 +207,8 @@ impl Debug for EsploraClient {
 
 impl EsploraClient {
     pub fn new(url: &SafeUrl) -> Result<Self, BitcoinRpcError> {
-        let builder = Builder::new(url.as_str().trim_end_matches('/'));
-        #[cfg(not(target_family = "wasm"))]
-        let builder = builder.timeout(std::time::Duration::from_secs(
-            ESPLORA_CLIENT_TIMEOUT_SECONDS,
-        ));
-        #[cfg(target_family = "wasm")]
-        let builder = builder.timeout(ESPLORA_CLIENT_TIMEOUT_SECONDS);
-
-        let client = builder
+        let client = Builder::new(url.as_str().trim_end_matches('/'))
+            .timeout(ESPLORA_CLIENT_TIMEOUT_SECONDS)
             .build_async()
             .map_err(|source| BitcoinRpcError::InvalidUrl {
                 url: url.to_string(),
@@ -253,11 +246,9 @@ impl IBitcoindRpc for EsploraClient {
         let mut last_seen: Option<Txid> = None;
 
         loop {
-            #[cfg(not(target_family = "wasm"))]
-            let page = self.client.get_scripthash_txs(script, last_seen);
-            #[cfg(target_family = "wasm")]
-            let page = self.client.scripthash_txs(script, last_seen);
-            let page = page
+            let page = self
+                .client
+                .scripthash_txs(script, last_seen)
                 .await
                 .map_err(|err| BitcoinRpcError::Backend(Box::new(err)))?;
 
