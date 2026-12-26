@@ -42,6 +42,7 @@ use fedimint_core::core::{DynInput, DynOutput, ModuleInstanceId, ModuleKind, Ope
 use fedimint_core::db::{
     AutocommitError, Database, DatabaseRecord, DatabaseTransaction, DbMigrationError,
     IDatabaseTransactionOpsCore as _, IDatabaseTransactionOpsCoreTyped as _, NonCommittable,
+    UndoJournal,
 };
 use fedimint_core::encoding::{Decodable, Encodable};
 use fedimint_core::endpoint_constants::{CLIENT_CONFIG_ENDPOINT, VERSION_ENDPOINT};
@@ -1122,7 +1123,35 @@ impl Client {
         Ok(out_point_range)
     }
 
+    /// Finalizes the transaction and submits it in `dbtx`.
+    ///
+    /// On an error `dbtx` is left as it was: the primary module takes the notes
+    /// it funds the transaction with out of the wallet before the transaction
+    /// is known to be valid, and a state transition that handles the error
+    /// commits `dbtx` all the same.
     async fn finalize_and_submit_transaction_inner(
+        &self,
+        dbtx: &mut DatabaseTransaction<'_>,
+        operation_id: OperationId,
+        tx_builder: TransactionBuilder,
+    ) -> Result<OutPointRange, TransactionSubmitError> {
+        let mut journal = UndoJournal::default();
+        let result = self
+            .finalize_and_submit_transaction_unguarded(
+                &mut dbtx.to_ref_with_undo(&mut journal),
+                operation_id,
+                tx_builder,
+            )
+            .await;
+
+        if result.is_err() {
+            dbtx.undo(journal).await;
+        }
+
+        result
+    }
+
+    async fn finalize_and_submit_transaction_unguarded(
         &self,
         dbtx: &mut DatabaseTransaction<'_>,
         operation_id: OperationId,

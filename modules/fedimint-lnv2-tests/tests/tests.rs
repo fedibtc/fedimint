@@ -23,7 +23,7 @@ use fedimint_core::module::{AmountUnit, Amounts, ApiRequestErased};
 use fedimint_core::secp256k1::{PublicKey, Scalar};
 use fedimint_core::time::duration_since_epoch;
 use fedimint_core::util::{NextOrPending as _, SafeUrl, backoff_util, retry};
-use fedimint_core::{Amount, OutPoint, TransactionId, msats, sats, secp256k1};
+use fedimint_core::{Amount, OutPoint, TieredCounts, TransactionId, msats, sats, secp256k1};
 use fedimint_dummy_client::{DummyClientInit, DummyClientModule};
 use fedimint_dummy_server::DummyInit;
 use fedimint_eventlog::{Event, EventLogEntry, EventLogId};
@@ -49,6 +49,8 @@ use fedimint_lnv2_common::{
 };
 use fedimint_lnv2_server::LightningInit;
 use fedimint_logging::LOG_TEST;
+use fedimint_mint_client::{MintClientInit, MintClientModule};
+use fedimint_mint_server::MintInit;
 use fedimint_testing::API_AUTH;
 use fedimint_testing::fixtures::Fixtures;
 use futures::StreamExt;
@@ -112,8 +114,22 @@ fn fixtures() -> Fixtures {
 }
 
 fn fixtures_with_gateway(gateway_conn: MockGatewayConnection) -> Fixtures {
-    let fixtures = Fixtures::new_primary(DummyClientInit, DummyInit);
+    with_lightning(
+        Fixtures::new_primary(DummyClientInit, DummyInit),
+        gateway_conn,
+    )
+}
 
+/// A federation whose clients hold their balance as notes of the mint module
+/// instead of the dummy module's plain counter.
+fn fixtures_with_mint() -> Fixtures {
+    with_lightning(
+        Fixtures::new_primary(MintClientInit, MintInit).with_module(DummyClientInit, DummyInit),
+        MockGatewayConnection::default(),
+    )
+}
+
+fn with_lightning(fixtures: Fixtures, gateway_conn: MockGatewayConnection) -> Fixtures {
     fixtures.with_module(
         LightningClientInit {
             gateway_conn: Some(Arc::new(gateway_conn)),
@@ -1168,6 +1184,191 @@ async fn unsolicited_dust_contract_does_not_wedge_the_client() -> anyhow::Result
     );
 
     Ok(())
+}
+
+/// A claim that fails leaves the wallet unchanged, including the notes that
+/// were picked for consolidation while its transaction was being balanced.
+///
+/// The invoice is created while the wallet is empty, when claiming it still
+/// pays off. By the time it is paid the wallet holds enough tiny notes to
+/// trigger consolidation, and those cost more to spend than they are worth, so
+/// the contract no longer covers the claim.
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_claim_keeps_the_notes_picked_for_consolidation() -> anyhow::Result<()> {
+    const NOTES_PER_DENOMINATION: u16 = 9;
+    const DENOMINATIONS: [u64; 4] = [1, 2, 4, 8];
+
+    let fixtures = fixtures_with_mint();
+    let fed = fixtures.new_fed_degraded().await;
+    let client = fed.new_client().await;
+    let funder = fed.new_client().await;
+
+    issue_notes(&funder, &[1 << 20], 1).await?;
+
+    // The gateway takes 2009 msats of this, which leaves a contract of 1020
+    // msats: enough for the lightning module's input fee of 1000 msats.
+    let lightning = client.get_first_module::<LightningClientModule>()?;
+    let operation_id = lightning
+        .receive(
+            msats(3_029),
+            3600,
+            Bolt11InvoiceDescription::Direct(String::new()),
+            Some(mock::gateway()),
+            Value::Null,
+        )
+        .await?
+        .1;
+
+    let contract = match client
+        .operation_log()
+        .get_operation(operation_id)
+        .await
+        .context("Operation not found")?
+        .meta::<LightningOperationMeta>()
+    {
+        LightningOperationMeta::Receive(meta) => meta.contract,
+        _ => panic!("Operation Meta is not a Receive variant"),
+    };
+    assert_eq!(contract.commitment.amount, msats(1_020));
+
+    issue_notes(&client, &DENOMINATIONS, NOTES_PER_DENOMINATION).await?;
+    let notes_before = note_counts(&client).await?;
+    assert_eq!(
+        notes_before.count_items(),
+        DENOMINATIONS.len() * usize::from(NOTES_PER_DENOMINATION)
+    );
+
+    fund_incoming_contract(&funder, &contract).await?;
+
+    assert_eq!(
+        lightning
+            .await_final_receive_operation_state(operation_id)
+            .await?,
+        FinalReceiveOperationState::Uneconomical
+    );
+    assert_eq!(note_counts(&client).await?, notes_before);
+
+    Ok(())
+}
+
+/// A claim that fails for any reason but the fees takes nothing out of the
+/// wallet and is tried again, instead of giving up the payment.
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_claim_is_tried_again() -> anyhow::Result<()> {
+    let fixtures = fixtures();
+    let fed = fixtures.new_fed_degraded().await;
+    let client = fed.new_client().await;
+    let funder = fed.new_client().await;
+
+    let dummy = client.get_first_module::<DummyClientModule>()?;
+    dummy.mock_receive(sats(500), AmountUnit::BITCOIN).await;
+    funder
+        .get_first_module::<DummyClientModule>()?
+        .mock_receive(sats(10_000), AmountUnit::BITCOIN)
+        .await;
+
+    let lightning = client.get_first_module::<LightningClientModule>()?;
+    let operation_id = lightning
+        .receive(
+            sats(1_000),
+            3600,
+            Bolt11InvoiceDescription::Direct(String::new()),
+            Some(mock::gateway()),
+            Value::Null,
+        )
+        .await?
+        .1;
+    let contract = match client
+        .operation_log()
+        .get_operation(operation_id)
+        .await
+        .context("Operation not found")?
+        .meta::<LightningOperationMeta>()
+    {
+        LightningOperationMeta::Receive(meta) => meta.contract,
+        _ => panic!("Operation Meta is not a Receive variant"),
+    };
+
+    dummy.fail_next_receives(3);
+    fund_incoming_contract(&funder, &contract).await?;
+
+    retry(
+        "waiting for the claim to fail",
+        backoff_util::aggressive_backoff(),
+        || async {
+            anyhow::ensure!(dummy.failures_left() < 3);
+            Ok(())
+        },
+    )
+    .await?;
+    assert_eq!(client.get_balance_for_btc().await?, sats(500));
+
+    assert_eq!(
+        lightning
+            .await_final_receive_operation_state(operation_id)
+            .await?,
+        FinalReceiveOperationState::Claimed
+    );
+    assert_eq!(dummy.failures_left(), 0);
+    client.await_no_active_states(operation_id).await;
+    assert_eq!(
+        client.get_balance_for_btc().await?,
+        sats(500) + contract.commitment.amount - msats(1_000)
+    );
+
+    Ok(())
+}
+
+/// Issues `count` notes of each of `denominations` to `client`, paid for by
+/// the dummy module.
+async fn issue_notes(
+    client: &ClientHandleArc,
+    denominations: &[u64],
+    count: u16,
+) -> anyhow::Result<()> {
+    let mint = client.get_first_module::<MintClientModule>()?;
+    let operation_id = OperationId::new_random();
+
+    let mut transaction = TransactionBuilder::new();
+    let mut total = Amount::ZERO;
+    let mut dbtx = mint.db.begin_transaction().await;
+
+    for denomination in denominations {
+        for _ in 0..count {
+            // The value of one note plus its fee yields exactly that note.
+            let amount = msats(denomination + 10);
+            let output = mint
+                .create_output(&mut dbtx.to_ref_nc(), operation_id, 0, amount)
+                .await;
+            transaction = transaction.with_outputs(output.into_dyn(mint.id));
+            total += amount;
+        }
+    }
+
+    dbtx.commit_tx().await;
+
+    let input = client
+        .get_first_module::<DummyClientModule>()?
+        .create_input(total);
+
+    client
+        .finalize_and_submit_transaction(
+            operation_id,
+            "Issuing notes",
+            |_| (),
+            transaction.with_inputs(input),
+        )
+        .await?;
+    client.await_no_active_states(operation_id).await;
+
+    Ok(())
+}
+
+async fn note_counts(client: &ClientHandleArc) -> anyhow::Result<TieredCounts> {
+    let mint = client.get_first_module::<MintClientModule>()?;
+    let mut dbtx = mint.db.begin_transaction_nc().await;
+
+    Ok(mint.get_note_counts_by_denomination(&mut dbtx).await)
 }
 
 #[tokio::test(flavor = "multi_thread")]
