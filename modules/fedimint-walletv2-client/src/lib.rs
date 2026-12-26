@@ -17,6 +17,7 @@ mod send_sm;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use api::WalletFederationApi;
@@ -67,6 +68,15 @@ use serde::{Deserialize, Serialize};
 use strum::IntoEnumIterator as _;
 use thiserror::Error;
 use tracing::{debug, warn};
+
+static RESCAN_ON_START: AtomicBool = AtomicBool::new(true);
+
+/// Whether clients opened from now on scan all outputs of the federation again
+/// when they start, or go on from where the last scan ended. Returns the
+/// previous value.
+pub fn set_rescan_on_start(enabled: bool) -> bool {
+    RESCAN_ON_START.swap(enabled, Ordering::Relaxed)
+}
 
 /// Number of output info entries to scan per batch.
 const SLICE_SIZE: u64 = 1000;
@@ -1131,15 +1141,17 @@ impl WalletClientModule {
             // Scan all outputs again after every start. The federation reports which of
             // them are spent, so this only claims what an earlier scan passed over: an
             // output that did not cover the fees at the time, or one that a client up to
-            // 0.13.1 gave up on because it failed to submit the claim.
-            {
-                let mut dbtx = module.db.begin_transaction().await;
-                dbtx.remove_entry(&NextOutputIndexKey).await;
-                dbtx.commit_tx().await;
-            }
+            // 0.13.1 gave up on because it failed to submit the claim. The stored
+            // position never moves back, so that a client started without the rescan
+            // goes on from there even if a rescan got stuck.
+            let mut next_output_index = if RESCAN_ON_START.load(Ordering::Relaxed) {
+                0
+            } else {
+                module.stored_next_output_index().await
+            };
 
             loop {
-                match module.check_outputs(&handle).await {
+                match module.check_outputs(&mut next_output_index, &handle).await {
                     Ok(skip_wait) => {
                         if skip_wait {
                             continue;
@@ -1155,10 +1167,12 @@ impl WalletClientModule {
         });
     }
 
-    async fn check_outputs(&self, handle: &TaskHandle) -> Result<bool, CheckOutputsError> {
+    async fn check_outputs(
+        &self,
+        next_output_index: &mut u64,
+        handle: &TaskHandle,
+    ) -> Result<bool, CheckOutputsError> {
         let mut dbtx = self.db.begin_transaction_nc().await;
-
-        let next_output_index = dbtx.get_value(&NextOutputIndexKey).await.unwrap_or(0);
 
         let mut valid_indices: Vec<u64> = dbtx
             .find_by_prefix(&ValidAddressIndexPrefix)
@@ -1174,7 +1188,7 @@ impl WalletClientModule {
 
         let outputs = self
             .module_api
-            .output_info_slice(next_output_index, next_output_index + SLICE_SIZE)
+            .output_info_slice(*next_output_index, *next_output_index + SLICE_SIZE)
             .await?;
 
         let returned_num = outputs.len();
@@ -1216,17 +1230,19 @@ impl WalletClientModule {
                 }
 
                 self.save_next_output_index(output.index + 1).await?;
+                *next_output_index = output.index + 1;
             }
         }
 
         // Most outputs belong to others, so save the position past them once.
         if let Some(output) = outputs.last() {
             self.save_next_output_index(output.index + 1).await?;
+            *next_output_index = output.index + 1;
         }
 
         debug!(
             target: LOG_CLIENT_MODULE_WALLETV2,
-            next_output_index,
+            next_output_index = *next_output_index,
             returned_num,
             matched_num,
             valid_indices_num = valid_indices.len(),
@@ -1236,7 +1252,18 @@ impl WalletClientModule {
         Ok(!outputs.is_empty())
     }
 
+    async fn stored_next_output_index(&self) -> u64 {
+        let mut dbtx = self.db.begin_transaction_nc().await;
+
+        dbtx.get_value(&NextOutputIndexKey).await.unwrap_or(0)
+    }
+
+    /// Stores the scan position unless a scan has been further already.
     async fn save_next_output_index(&self, index: u64) -> Result<(), DatabaseError> {
+        if index <= self.stored_next_output_index().await {
+            return Ok(());
+        }
+
         let mut dbtx = self.db.begin_transaction().await;
 
         dbtx.insert_entry(&NextOutputIndexKey, &index).await;
