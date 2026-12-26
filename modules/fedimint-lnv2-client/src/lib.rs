@@ -45,8 +45,9 @@ use fedimint_core::module::{
 use fedimint_core::secp256k1::SECP256K1;
 use fedimint_core::task::TaskGroup;
 use fedimint_core::time::duration_since_epoch;
+use fedimint_core::util::backoff_util::api_networking_backoff;
 use fedimint_core::util::{FmtCompact as _, SafeUrl};
-use fedimint_core::{Amount, PeerId, apply, async_trait_maybe_send, runtime};
+use fedimint_core::{Amount, PeerId, apply, async_trait_maybe_send, runtime, util};
 use fedimint_derive_secret::{ChildId, DerivableSecret};
 use fedimint_lnv2_common::config::LightningClientConfig;
 use fedimint_lnv2_common::contracts::{IncomingContract, OutgoingContract, PaymentImage};
@@ -1141,7 +1142,11 @@ impl LightningClientModule {
         // Quoting the claim against this federation's fee consensus is exact, where a
         // fixed floor is either too permissive or too strict depending on how the
         // federation is configured.
-        if !self.is_worth_claiming(contract_amount).await {
+        if !self
+            .is_worth_claiming(contract_amount)
+            .await
+            .unwrap_or(false)
+        {
             return Err(ReceiveError::AmountTooSmall);
         }
 
@@ -1244,13 +1249,15 @@ impl LightningClientModule {
     /// actual claim - the lightning input fee at this federation's fee
     /// consensus, the change the primary module has to mint, and the
     /// sub-denomination remainder that cannot be minted at all - rather than
-    /// assuming a floor. A quote that fails outright is the same verdict: the
+    /// assuming a floor. A quote that lacks funds is the same verdict: the
     /// claim spends the contract as the transaction's only input, so a fee
     /// larger than the contract leaves a transaction that cannot be balanced.
-    async fn is_worth_claiming(&self, amount: Amount) -> bool {
+    /// Any other error says nothing about the contract.
+    async fn is_worth_claiming(&self, amount: Amount) -> Result<bool, TransactionSubmitError> {
         match self.receive_fee_quote(amount).await {
-            Ok(quote) => quote.total().get_bitcoin() < amount,
-            Err(_) => false,
+            Ok(quote) => Ok(quote.total().get_bitcoin() < amount),
+            Err(err) if err.is_insufficient_funds() => Ok(false),
+            Err(err) => Err(err),
         }
     }
 
@@ -1561,9 +1568,9 @@ impl LightningClientModule {
         );
     }
 
-    /// Reads the next incoming contracts the federation funded, starts a
-    /// receive for those paid to our lnurl, and wakes the receives of those we
-    /// already wait for.
+    /// Reads the next incoming contracts the federation funded, wakes the
+    /// receives of those we already wait for, and starts a receive for the
+    /// others that are ours.
     async fn receive_funded_contracts(&self, custom_meta: Value) {
         // Read the stream cursor with a short-lived transaction. It must NOT stay open
         // across the long-poll below: RocksDB's optimistic transactions validate a
@@ -1593,9 +1600,7 @@ impl LightningClientModule {
             let operation_id = OperationId::from_encodable(contract);
 
             if !self.client_ctx.operation_exists(operation_id).await
-                && !self
-                    .start_lnurl_receive(contract, custom_meta.clone())
-                    .await
+                && !self.start_receive(contract, custom_meta.clone()).await
             {
                 continue;
             }
@@ -1621,27 +1626,42 @@ impl LightningClientModule {
     }
 
     /// Starts a receive for a funded contract nobody waits for yet, if it is
-    /// paid to our lnurl. Returns whether it did.
-    async fn start_lnurl_receive(&self, contract: &IncomingContract, custom_meta: Value) -> bool {
+    /// paid to our lnurl or to an invoice that another client with our secret
+    /// created, such as this wallet before it was restored. Returns whether it
+    /// did.
+    async fn start_receive(&self, contract: &IncomingContract, custom_meta: Value) -> bool {
         // The stream carries every incoming contract the federation funded, and
         // anyone can address one to a published lnurl key. Check that it is ours
         // before quoting - recovering the keys is local arithmetic, the quote
         // reads the wallet - and skip the contracts the claim fee would swallow,
         // so that unsolicited dust never becomes an operation in the first place.
-        let keys = runtime::spawn_blocking({
-            let sk = self.lnurl_keypair.secret_key();
+        let sk = runtime::spawn_blocking({
+            let sks = [self.lnurl_keypair, self.keypair].map(|keypair| keypair.secret_key());
             let tpe_agg_pk = self.cfg.tpe_agg_pk;
             let contract = contract.clone();
 
-            move || recover_contract_keys(sk, &tpe_agg_pk, &contract)
+            move || {
+                sks.into_iter()
+                    .find(|sk| recover_contract_keys(*sk, &tpe_agg_pk, &contract).is_some())
+            }
         })
         .await;
 
-        if keys.is_none() {
+        let Some(sk) = sk else {
             return false;
-        }
+        };
 
-        if !self.is_worth_claiming(contract.commitment.amount).await {
+        // Without a verdict the contract must not be passed over, there may be no
+        // primary module until a recovery is complete
+        let is_worth_claiming = util::retry(
+            "quote-incoming-contract-claim",
+            api_networking_backoff(),
+            || self.is_worth_claiming(contract.commitment.amount),
+        )
+        .await
+        .expect("Retries until it succeeds");
+
+        if !is_worth_claiming {
             warn!(
                 target: LOG_CLIENT_MODULE_LNV2,
                 amount = %contract.commitment.amount,
@@ -1651,8 +1671,10 @@ impl LightningClientModule {
             return false;
         }
 
+        // Only the client that created an invoice knows it, so its payment is
+        // recorded like one to our lnurl
         self.receive_incoming_contract(
-            self.lnurl_keypair.secret_key(),
+            sk,
             contract.clone(),
             LightningOperationMeta::LnurlReceive(LnurlReceiveOperationMeta {
                 contract: contract.clone(),
