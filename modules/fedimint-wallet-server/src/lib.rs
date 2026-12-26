@@ -64,6 +64,7 @@ use fedimint_core::module::{
     ModuleConsensusVersion, ModuleInit, TransactionItemAmounts, admin_api_endpoint,
     public_api_endpoint,
 };
+use fedimint_core::runtime::timeout;
 use fedimint_core::task::TaskGroup;
 #[cfg(not(target_family = "wasm"))]
 use fedimint_core::task::sleep;
@@ -1966,35 +1967,26 @@ impl Wallet {
     /// since we can no longer participate in consensus if our bitcoin backend
     /// is unable to observe the same chain tip as our peers.
     async fn wait_for_finality_confs_or_shutdown(&self, consensus_block_count: u32) {
-        let backoff = if is_running_in_test_env() {
-            // every 100ms for 60s
-            backoff_util::custom_backoff(
-                Duration::from_millis(100),
-                Duration::from_millis(100),
-                Some(10 * 60),
-            )
+        let limit = if is_running_in_test_env() {
+            Duration::from_mins(1)
         } else {
-            // every max 10s for 1 hour
-            backoff_util::fibonacci_max_one_hour()
+            Duration::from_hours(1)
         };
-
-        let wait_for_finality_confs = || async {
-            let our_chain_tip_block_count = self.get_block_count()?;
-            let consensus_chain_tip_block_count =
-                consensus_block_count + self.cfg.consensus.finality_delay;
-
-            if consensus_chain_tip_block_count <= our_chain_tip_block_count {
-                Ok(())
-            } else {
-                Err(anyhow::anyhow!("not enough confirmations"))
-            }
-        };
-
-        if retry("wait_for_finality_confs", backoff, wait_for_finality_confs)
-            .await
-            .is_err()
-        {
+        let required =
+            u64::from(consensus_block_count) + u64::from(self.cfg.consensus.finality_delay);
+        // Like get_block_count, reject counts outside the wallet's u32 range.
+        let wait = self
+            .btc_rpc
+            .wait_for_block_count(required..=u64::from(u32::MAX));
+        if timeout(limit, wait).await.is_err() {
+            warn!(
+                target: LOG_MODULE_WALLET,
+                required,
+                "Timed out waiting for bitcoin confirmations"
+            );
             self.graceful_shutdown().await;
+            // A timeout is not permission to start reading blocks.
+            std::future::pending::<()>().await;
         }
     }
 
