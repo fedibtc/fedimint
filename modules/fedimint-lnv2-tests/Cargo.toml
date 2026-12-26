@@ -57,6 +57,8 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 assert_matches = { workspace = true }
+fedimint-mint-client = { workspace = true }
+fedimint-mint-server = { workspace = true }
 
 [lints]
 workspace = true

@@ -967,8 +967,10 @@ impl WalletClientModule {
 
     /// Issue ecash for an unspent output with a given fee.
     ///
-    /// Returns `None` if the output value cannot cover the fee, or if the
-    /// remainder is too small to fund the claim transaction's fees.
+    /// Returns `None` if the output value does not exceed the on-chain fee and
+    /// the federation's fee for the input. Claiming such an output would spend
+    /// the ecash the client already has, or could not be funded at all. An
+    /// error says nothing about the output, which stays claimable.
     async fn receive_output(
         &self,
         output_index: u64,
@@ -976,7 +978,13 @@ impl WalletClientModule {
         address_index: u64,
         fee: bitcoin::Amount,
         outpoint: Option<bitcoin::OutPoint>,
-    ) -> Option<(OperationId, TransactionId)> {
+    ) -> Result<Option<(OperationId, TransactionId)>, TransactionSubmitError> {
+        let amount = Amount::from_sats(value.to_sat().saturating_sub(fee.to_sat()));
+
+        if amount <= self.cfg.fee_consensus.fee(amount) {
+            return Ok(None);
+        }
+
         let operation_id = OperationId::new_random();
 
         let client_input = ClientInput::<WalletInput> {
@@ -986,7 +994,7 @@ impl WalletClientModule {
                 tweak: self.derive_tweak(address_index).public_key(),
             }),
             keys: vec![self.derive_tweak(address_index)],
-            amounts: Amounts::new_bitcoin(Amount::from_sats(value.checked_sub(fee)?.to_sat())),
+            amounts: Amounts::new_bitcoin(amount),
         };
 
         let client_input_sm = ClientInputSM::<WalletClientStateMachines> {
@@ -1032,10 +1040,9 @@ impl WalletClientModule {
                     outpoint,
                 },
             )
-            .await
-            .ok()?;
+            .await?;
 
-        Some((operation_id, range.txid()))
+        Ok(Some((operation_id, range.txid())))
     }
 
     /// Submits a transaction as a new operation and logs the event that
@@ -1121,6 +1128,16 @@ impl WalletClientModule {
                 dbtx.commit_tx().await;
             }
 
+            // Scan all outputs again after every start. The federation reports which of
+            // them are spent, so this only claims what an earlier scan passed over: an
+            // output that did not cover the fees at the time, or one that a client up to
+            // 0.13.1 gave up on because it failed to submit the claim.
+            {
+                let mut dbtx = module.db.begin_transaction().await;
+                dbtx.remove_entry(&NextOutputIndexKey).await;
+                dbtx.commit_tx().await;
+            }
+
             loop {
                 match module.check_outputs(&handle).await {
                     Ok(skip_wait) => {
@@ -1197,14 +1214,14 @@ impl WalletClientModule {
 
                     address_map.insert(self.derive_address(index).script_pubkey(), index);
                 }
+
+                self.save_next_output_index(output.index + 1).await?;
             }
+        }
 
-            let mut dbtx = self.db.begin_transaction().await;
-
-            dbtx.insert_entry(&NextOutputIndexKey, &(output.index + 1))
-                .await;
-
-            dbtx.commit_tx_result().await?;
+        // Most outputs belong to others, so save the position past them once.
+        if let Some(output) = outputs.last() {
+            self.save_next_output_index(output.index + 1).await?;
         }
 
         debug!(
@@ -1217,6 +1234,14 @@ impl WalletClientModule {
         );
 
         Ok(!outputs.is_empty())
+    }
+
+    async fn save_next_output_index(&self, index: u64) -> Result<(), DatabaseError> {
+        let mut dbtx = self.db.begin_transaction().await;
+
+        dbtx.insert_entry(&NextOutputIndexKey, &index).await;
+
+        dbtx.commit_tx_result().await
     }
 
     async fn process_unspent_output(
@@ -1260,7 +1285,7 @@ impl WalletClientModule {
                 receive_fee,
                 output.outpoint,
             )
-            .await
+            .await?
         {
             debug!(
                 target: LOG_CLIENT_MODULE_WALLETV2,
@@ -1428,6 +1453,10 @@ enum ProcessOutputError {
     /// The federation has no consensus feerate to price the claim with.
     #[error("No consensus feerate is available")]
     NoFeerate,
+
+    /// The claim transaction could not be built or submitted.
+    #[error("Failed to submit the claim transaction")]
+    Submit(#[from] TransactionSubmitError),
 
     /// The claim transaction was rejected.
     #[error("Claim transaction was rejected: {0}")]
