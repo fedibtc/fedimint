@@ -31,7 +31,7 @@ use fedimint_walletv2_client::events::{
 };
 use fedimint_walletv2_client::{
     FinalReceiveOperationState, FinalSendOperationState, MempoolVisibility, ReceiveProgress,
-    SendError, WalletClientInit, WalletClientModule,
+    SendError, WalletClientInit, WalletClientModule, set_rescan_on_start,
 };
 use fedimint_walletv2_common::endpoint_constants::VOLUME_STATS_ENDPOINT;
 use fedimint_walletv2_common::{KIND, WalletVolume, WalletVolumeStats};
@@ -1061,6 +1061,26 @@ fn root_secret() -> RootSecret {
     RootSecret::StandardDoubleDerive(PlainRootSecretStrategy::to_root_secret(&[0x42; 64]))
 }
 
+/// Held by the tests that depend on [`set_rescan_on_start`], which applies to
+/// the whole process.
+static RESCAN_ON_START_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Turns the rescan off until dropped.
+struct RescanOff;
+
+impl RescanOff {
+    fn new() -> Self {
+        set_rescan_on_start(false);
+        Self
+    }
+}
+
+impl Drop for RescanOff {
+    fn drop(&mut self) {
+        set_rescan_on_start(true);
+    }
+}
+
 async fn close(client: ClientHandleArc) {
     Arc::try_unwrap(client)
         .expect("no other owner")
@@ -1089,6 +1109,7 @@ async fn count_operations(client: &ClientHandleArc) -> usize {
 /// the next time the client starts, and only once however often it starts.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_passed_over_deposit_is_claimed_once_after_a_restart() -> anyhow::Result<()> {
+    let _lock = RESCAN_ON_START_LOCK.lock().await;
     let fixtures = fixtures();
     let fed = fixtures.new_fed_not_degraded().await;
     let bitcoin = fixtures.bitcoin();
@@ -1124,6 +1145,14 @@ async fn a_passed_over_deposit_is_claimed_once_after_a_restart() -> anyhow::Resu
 
     pass_over_all_outputs(&db, wallet_module_id).await;
 
+    // Without the rescan the client goes on from the stored position.
+    let rescan_off = RescanOff::new();
+    let client = fed.open_client_with_db(db.clone(), root_secret()).await;
+    sleep_in_test("a claim would show up", Duration::from_secs(10)).await;
+    assert_eq!(count_operations(&client).await, 0);
+    close(client).await;
+    drop(rescan_off);
+
     let client = fed.open_client_with_db(db.clone(), root_secret()).await;
     await_federation_total_value(&other_client, Amount::from_sat(99_000_000)).await?;
     client.wait_for_all_active_state_machines().await;
@@ -1131,6 +1160,17 @@ async fn a_passed_over_deposit_is_claimed_once_after_a_restart() -> anyhow::Resu
     let balance = client.get_balance_for_btc().await?;
     assert!(balance > fedimint_core::Amount::from_sats(99_000_000));
     close(client).await;
+
+    let (module_db, _) = db.with_prefix_module_id(wallet_module_id);
+    assert_eq!(
+        module_db
+            .begin_transaction_nc()
+            .await
+            .get_value(&NextOutputIndexKey)
+            .await,
+        Some(1_000),
+        "the rescan must not move the stored position back"
+    );
 
     for _ in 0..2 {
         pass_over_all_outputs(&db, wallet_module_id).await;
@@ -1216,6 +1256,7 @@ async fn outputs_that_do_not_cover_the_fees_are_passed_over() -> anyhow::Result<
 /// once, although it scans the outputs again when it starts.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_restart_during_a_claim_does_not_claim_twice() -> anyhow::Result<()> {
+    let _lock = RESCAN_ON_START_LOCK.lock().await;
     let fixtures = fixtures();
     let fed = fixtures.new_fed_not_degraded().await;
     let bitcoin = fixtures.bitcoin();
