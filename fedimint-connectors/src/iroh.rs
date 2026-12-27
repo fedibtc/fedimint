@@ -172,6 +172,10 @@ pub(crate) struct IrohConnector {
     /// on redial, so the map stays bounded by the number of distinct peers.
     next_connections: Arc<Mutex<BTreeMap<NodeId, iroh_next::endpoint::Connection>>>,
 
+    /// Every [`GatewayConnection`] holds a receiver, so that [`Self::close`]
+    /// can wait for the requests on them.
+    gateway_connections: Arc<watch::Sender<()>>,
+
     /// Tasks refusing incoming connection attempts on both endpoints, aborted
     /// with the last clone of this connector so they release the endpoints.
     _refuse_incoming: Arc<[AbortOnDropHandle<()>; 2]>,
@@ -372,6 +376,7 @@ impl IrohConnector {
             connection_overrides: BTreeMap::new(),
             path_change,
             next_connections: Arc::new(Mutex::new(BTreeMap::new())),
+            gateway_connections: Arc::new(watch::channel(()).0),
             _refuse_incoming: refuse_incoming,
         })
     }
@@ -396,6 +401,13 @@ impl IrohConnector {
                 incoming.refuse();
             }
         }))
+    }
+
+    fn gateway_connection(&self, connection: Connection) -> GatewayConnection {
+        GatewayConnection {
+            connection,
+            _open: self.gateway_connections.subscribe(),
+        }
     }
 
     pub(crate) fn with_connection_override(mut self, node: NodeId, addr: NodeAddr) -> Self {
@@ -506,12 +518,12 @@ impl crate::Connector for IrohConnector {
                 self.path_change.clone(),
             );
 
-            Ok(IGatewayConnection::into_dyn(conn))
+            Ok(IGatewayConnection::into_dyn(self.gateway_connection(conn)))
         } else {
             let conn = connect_stable(&self.stable, node_id, FEDIMINT_GATEWAY_ALPN)
                 .await
                 .map_err(ConnectorError::Transport)?;
-            Ok(IGatewayConnection::into_dyn(conn))
+            Ok(IGatewayConnection::into_dyn(self.gateway_connection(conn)))
         }
     }
 
@@ -546,6 +558,17 @@ impl crate::Connector for IrohConnector {
             Ok(iroh::endpoint::ConnectionType::Mixed(..)) => Connectivity::Mixed,
             Ok(iroh::endpoint::ConnectionType::None) | Err(_) => Connectivity::Unknown,
         }
+    }
+
+    fn is_stale_after_suspension(&self) -> bool {
+        // The endpoints keep a relay connection and what they know of the paths
+        // to each peer, and can take many seconds to find out that it is dead.
+        true
+    }
+
+    async fn close(&self) {
+        self.gateway_connections.closed().await;
+        futures::join!(self.stable.close(), self.next.close());
     }
 
     async fn iroh_peer_info(
@@ -965,6 +988,14 @@ impl IConnection for Connection {
     fn is_connected(&self) -> bool {
         self.close_reason().is_none()
     }
+
+    fn close(&self) {
+        Self::close(
+            self,
+            iroh::endpoint::VarInt::from_u32(0),
+            b"connection reset",
+        );
+    }
 }
 
 #[async_trait]
@@ -1042,6 +1073,14 @@ impl IConnection for iroh_next::endpoint::Connection {
     fn is_connected(&self) -> bool {
         self.close_reason().is_none()
     }
+
+    fn close(&self) {
+        Self::close(
+            self,
+            iroh_next::endpoint::VarInt::from_u32(0),
+            b"connection reset",
+        );
+    }
 }
 
 #[async_trait]
@@ -1104,8 +1143,35 @@ impl IGuardianConnection for iroh_next::endpoint::Connection {
     }
 }
 
+/// A connection to a gateway, closed when the last handle is dropped.
+///
+/// It keeps the default [`IConnection::close`], because a request in flight can
+/// be waiting for the result of a payment.
+#[derive(Debug)]
+struct GatewayConnection {
+    connection: Connection,
+    _open: watch::Receiver<()>,
+}
+
+impl Drop for GatewayConnection {
+    fn drop(&mut self) {
+        IConnection::close(&self.connection);
+    }
+}
+
 #[apply(async_trait_maybe_send!)]
-impl IGatewayConnection for Connection {
+impl IConnection for GatewayConnection {
+    async fn await_disconnection(&self) {
+        self.connection.await_disconnection().await;
+    }
+
+    fn is_connected(&self) -> bool {
+        self.connection.is_connected()
+    }
+}
+
+#[apply(async_trait_maybe_send!)]
+impl IGatewayConnection for GatewayConnection {
     async fn request(
         &self,
         password: Option<String>,
@@ -1121,6 +1187,7 @@ impl IGatewayConnection for Connection {
         let json = serde_json::to_vec(&iroh_request).expect("serialization cant fail");
 
         let (mut sink, mut stream) = self
+            .connection
             .open_bi()
             .await
             .map_err(|e| ServerError::Transport(e.into()))?;

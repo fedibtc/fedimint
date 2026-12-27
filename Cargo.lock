@@ -6623,7 +6623,7 @@ dependencies = [
 [[package]]
 name = "iroh-base"
 version = "0.35.0"
-source = "git+https://github.com/fedibtc/iroh?rev=fef0f4ad24471fc5c864be767ad6c2e8e7dfda86#fef0f4ad24471fc5c864be767ad6c2e8e7dfda86"
+source = "git+https://github.com/fedibtc/iroh?rev=6d3ede14671189d49c7fe3d8f8c4bf6ed8b50422#6d3ede14671189d49c7fe3d8f8c4bf6ed8b50422"
 dependencies = [
  "curve25519-dalek 4.1.3",
  "data-encoding",
@@ -6680,7 +6680,7 @@ dependencies = [
 [[package]]
 name = "iroh-fedimint"
 version = "0.35.0"
-source = "git+https://github.com/fedibtc/iroh?rev=fef0f4ad24471fc5c864be767ad6c2e8e7dfda86#fef0f4ad24471fc5c864be767ad6c2e8e7dfda86"
+source = "git+https://github.com/fedibtc/iroh?rev=6d3ede14671189d49c7fe3d8f8c4bf6ed8b50422#6d3ede14671189d49c7fe3d8f8c4bf6ed8b50422"
 dependencies = [
  "aead 0.5.2",
  "anyhow",
@@ -6868,7 +6868,7 @@ dependencies = [
 [[package]]
 name = "iroh-relay"
 version = "0.35.0"
-source = "git+https://github.com/fedibtc/iroh?rev=fef0f4ad24471fc5c864be767ad6c2e8e7dfda86#fef0f4ad24471fc5c864be767ad6c2e8e7dfda86"
+source = "git+https://github.com/fedibtc/iroh?rev=6d3ede14671189d49c7fe3d8f8c4bf6ed8b50422#6d3ede14671189d49c7fe3d8f8c4bf6ed8b50422"
 dependencies = [
  "anyhow",
  "bytes",

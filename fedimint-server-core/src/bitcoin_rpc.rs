@@ -1,15 +1,17 @@
 use std::fmt::Debug;
+use std::ops::RangeBounds;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Result, ensure};
 use fedimint_core::bitcoin::{Block, BlockHash, Network, Transaction, Txid};
 use fedimint_core::envs::BitcoinRpcConfig;
+use fedimint_core::runtime::timeout;
 use fedimint_core::task::TaskGroup;
-use fedimint_core::util::{FmtCompact as _, SafeUrl};
+use fedimint_core::util::{FmtCompact as _, SafeUrl, backoff_util};
 use fedimint_core::{ChainId, Feerate};
 use fedimint_logging::LOG_SERVER;
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use tracing::{debug, warn};
 
 use crate::dashboard_ui::ServerBitcoinRpcStatus;
@@ -49,6 +51,8 @@ pub fn network_from_chain_id(chain_id: ChainId) -> Network {
 pub struct ServerBitcoinRpcMonitor {
     rpc: DynServerBitcoinRpc,
     status_receiver: watch::Receiver<Option<ServerBitcoinRpcStatus>>,
+    refresh: Arc<Notify>,
+    update_interval: Duration,
     /// Cached chain ID (block hash at height 1) - fetched once and never
     /// changes
     chain_id: OnceLock<ChainId>,
@@ -62,6 +66,8 @@ impl ServerBitcoinRpcMonitor {
     ) -> Self {
         let (status_sender, status_receiver) = watch::channel(None);
 
+        let refresh = Arc::new(Notify::new());
+        let refresh_rx = refresh.clone();
         let rpc_clone = rpc.clone();
         debug!(
             target: LOG_SERVER,
@@ -72,26 +78,40 @@ impl ServerBitcoinRpcMonitor {
         task_group.spawn_cancellable("bitcoin-status-update", async move {
             let mut interval = tokio::time::interval(update_interval);
             loop {
-                interval.tick().await;
-                match Self::fetch_status(&rpc_clone).await {
-                    Ok(new_status) => {
-                        status_sender.send_replace(Some(new_status));
-                    }
+                let requested = tokio::select! {
+                    biased;
+                    _ = interval.tick() => false,
+                    () = refresh_rx.notified() => true,
+                };
+                let status = match Self::fetch_status(&rpc_clone).await {
+                    Ok(status) => Some(status),
                     Err(err) => {
                         warn!(
                             target: LOG_SERVER,
                             err = %err.fmt_compact(),
                             "Bitcoin status update failed"
                         );
-                        status_sender.send_replace(None);
+                        None
                     }
+                };
+                if requested {
+                    // A lagging backend shouldn't wake the pending receive scanner
+                    // or postpone the regular poll on every retry.
+                    let tip = |s: &ServerBitcoinRpcStatus| (s.network, s.block_count);
+                    if status_sender.borrow().as_ref().map(tip) == status.as_ref().map(tip) {
+                        continue;
+                    }
+                    interval.reset();
                 }
+                status_sender.send_replace(status);
             }
         });
 
         Self {
             rpc,
             status_receiver,
+            refresh,
+            update_interval,
             chain_id: OnceLock::new(),
         }
     }
@@ -128,6 +148,38 @@ impl ServerBitcoinRpcMonitor {
         self.status_receiver.borrow().clone()
     }
 
+    /// Wait for our own Bitcoin backend to reach the count required by
+    /// consensus. Other guardians may have seen the block since our last
+    /// poll. Ask the monitor to check now, then back off to its regular
+    /// cadence if our backend really is behind.
+    pub async fn wait_for_block_count(&self, required: impl RangeBounds<u64>) {
+        let mut status = self.subscribe_status();
+        let ready = |s: &Option<ServerBitcoinRpcStatus>| {
+            s.as_ref()
+                .is_some_and(|s| required.contains(&s.block_count))
+        };
+        if ready(&status.borrow()) {
+            return;
+        }
+
+        self.refresh.notify_one();
+        for delay in backoff_util::background_backoff() {
+            if delay >= self.update_interval {
+                break;
+            }
+            match timeout(delay, status.wait_for(ready)).await {
+                Ok(Ok(_)) => return,
+                Ok(Err(_)) => break,
+                Err(_) => self.refresh.notify_one(),
+            }
+        }
+
+        if status.wait_for(ready).await.is_err() {
+            // The monitor stopped during shutdown. Never proceed without finality.
+            std::future::pending::<()>().await;
+        }
+    }
+
     /// Returns a receiver that can be awaited to be notified whenever the
     /// status is refreshed.
     ///
@@ -135,9 +187,8 @@ impl ServerBitcoinRpcMonitor {
     /// of running an independent timer, which would otherwise read a status
     /// that is already up to one update interval stale before sleeping again.
     ///
-    /// Note the monitor republishes on every update interval regardless of
-    /// whether the status actually changed, so the receiver fires once per
-    /// interval rather than only on a real change.
+    /// The monitor publishes on every periodic poll and also when an
+    /// on-demand refresh changes the block count, network or connectivity.
     pub fn subscribe_status(&self) -> watch::Receiver<Option<ServerBitcoinRpcStatus>> {
         self.status_receiver.clone()
     }
@@ -212,6 +263,8 @@ impl Clone for ServerBitcoinRpcMonitor {
         Self {
             rpc: self.rpc.clone(),
             status_receiver: self.status_receiver.clone(),
+            refresh: self.refresh.clone(),
+            update_interval: self.update_interval,
             chain_id: self
                 .chain_id
                 .get()

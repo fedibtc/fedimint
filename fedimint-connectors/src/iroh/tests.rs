@@ -856,6 +856,80 @@ async fn advertised_endpoint_falls_back_to_the_iroh_0_35_identity() {
     next_accept.abort();
 }
 
+/// A replaced connector lets a request to a gateway finish before it closes.
+#[tokio::test(flavor = "multi_thread")]
+async fn closing_waits_for_requests_to_gateways() -> anyhow::Result<()> {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use fedimint_core::module::{FEDIMINT_GATEWAY_ALPN, IrohGatewayResponse};
+    use tokio::sync::oneshot;
+
+    use crate::Connector as _;
+
+    let gateway = iroh::Endpoint::builder()
+        .relay_mode(iroh::RelayMode::Disabled)
+        .bind_addr_v4("127.0.0.1:0".parse()?)
+        .alpns(vec![FEDIMINT_GATEWAY_ALPN.to_vec()])
+        .bind()
+        .await?;
+    let id = gateway.node_id();
+    let addr = gateway.bound_sockets().0;
+    let (asked_tx, asked) = oneshot::channel();
+    let (answer, answer_rx) = oneshot::channel::<()>();
+    fedimint_core::runtime::spawn("test gateway", async move {
+        let connection = gateway.accept().await.expect("dialed").await.unwrap();
+        let (mut sink, mut stream) = connection.accept_bi().await.unwrap();
+        stream.read_to_end(1000).await.unwrap();
+        asked_tx.send(()).unwrap();
+        answer_rx.await.unwrap();
+        let response = IrohGatewayResponse {
+            status: 200,
+            body: "preimage".into(),
+        };
+        sink.write_all(&serde_json::to_vec(&response).unwrap())
+            .await
+            .unwrap();
+        sink.finish().unwrap();
+        connection.closed().await;
+    });
+
+    let connector = Arc::new(
+        IrohConnector::new_no_overrides(
+            None,
+            false,
+            true,
+            Arc::new(tokio::sync::watch::channel(0).0),
+        )
+        .await?
+        .with_connection_override(id, iroh::NodeAddr::new(id).with_direct_addresses([addr])),
+    );
+    let connection = connector
+        .connect_gateway(&SafeUrl::parse(&format!("iroh://{id}"))?)
+        .await?;
+    let request = fedimint_core::runtime::spawn("test request", async move {
+        connection
+            .request(None, reqwest::Method::POST, "/pay_invoice", None)
+            .await
+    });
+    asked.await?;
+
+    let mut closing = fedimint_core::runtime::spawn("test close", {
+        let connector = connector.clone();
+        async move { connector.close().await }
+    });
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), &mut closing)
+            .await
+            .is_err(),
+        "closed under a request"
+    );
+    answer.send(()).expect("the gateway waits");
+    assert_eq!(request.await??, "preimage");
+    tokio::time::timeout(Duration::from_secs(10), closing).await??;
+    Ok(())
+}
+
 /// The client's Iroh 1.0 endpoint only homes on Fedimint relays, and still
 /// reaches a guardian homed on a relay outside that map (here n0's public
 /// relays) through the relay URL in the guardian's address. Relay-only on
