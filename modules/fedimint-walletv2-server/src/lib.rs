@@ -95,7 +95,7 @@ use secp256k1::{PublicKey, Scalar, SecretKey};
 use serde::{Deserialize, Serialize};
 use strum::IntoEnumIterator;
 use tokio::sync::watch;
-use tracing::{debug, info};
+use tracing::debug;
 
 use crate::db::{
     BlockCountVoteKey, BlockCountVotePrefix, FeeRateVoteKey, FeeRateVotePrefix, TxInfoKey,
@@ -1180,16 +1180,17 @@ impl Wallet {
         // test deposits are mined before the first walletv2 block count
         // transition is processed.
         let scan_from_genesis = self.cfg.consensus.network == bitcoin::Network::Regtest;
-        if old_consensus_block_count == 0 && !scan_from_genesis {
+        if old_consensus_block_count == new_consensus_block_count
+            || (old_consensus_block_count == 0 && !scan_from_genesis)
+        {
             return Ok(());
         }
 
         // Our bitcoin backend needs to be synced for the following calls to the
         // get_block rpc to be safe for consensus.
-        self.await_local_sync_to_block_count(
-            new_consensus_block_count + CONFIRMATION_FINALITY_DELAY,
-        )
-        .await;
+        self.btc_rpc
+            .wait_for_block_count(new_consensus_block_count + CONFIRMATION_FINALITY_DELAY..)
+            .await;
 
         for height in old_consensus_block_count..new_consensus_block_count {
             // Verify network matches (status should be available after sync)
@@ -1329,22 +1330,6 @@ impl Wallet {
         }
 
         Ok(())
-    }
-
-    async fn await_local_sync_to_block_count(&self, block_count: u64) {
-        loop {
-            if self
-                .btc_rpc
-                .status()
-                .is_some_and(|status| status.block_count >= block_count)
-            {
-                break;
-            }
-
-            info!(target: LOG_MODULE_WALLETV2, "Waiting for local bitcoin backend to sync to block count {block_count}");
-
-            sleep(common::sleep_duration()).await;
-        }
     }
 
     /// Add a processed flow to the current volume bucket.

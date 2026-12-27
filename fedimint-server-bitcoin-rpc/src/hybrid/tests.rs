@@ -474,3 +474,108 @@ async fn monitor_read_failure_does_not_suppress_broadcast() {
         .await
         .unwrap();
 }
+
+#[tokio::test(start_paused = true)]
+async fn monitor_refreshes_a_stale_block_count_without_waiting_for_the_next_poll() {
+    let (rpc, primary, fallback) = hybrid();
+    let tasks = TaskGroup::new();
+    let monitor = ServerBitcoinRpcMonitor::new(rpc.into_dyn(), Duration::from_mins(1), &tasks);
+    let mut updates = monitor.subscribe_status();
+    updates.changed().await.unwrap();
+    assert_eq!(monitor.status().unwrap().block_count, 100);
+
+    primary.state.lock().unwrap().count = 101;
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        monitor.clone().wait_for_block_count(101..),
+    )
+    .await
+    .expect("the monitor should recheck immediately");
+    assert_eq!(monitor.status().unwrap().block_count, 101);
+
+    // The next consumer can use the refreshed count without another RPC.
+    monitor
+        .wait_for_block_count(101..=u64::from(u32::MAX))
+        .await;
+    tokio::task::yield_now().await;
+    assert_eq!(primary.calls("count"), 1);
+    assert_eq!(fallback.calls("count"), 0);
+    tasks
+        .shutdown_join_all(Duration::from_secs(1))
+        .await
+        .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn monitor_waits_for_the_backend_and_backs_off_while_behind() {
+    let (rpc, primary, fallback) = hybrid();
+    let tasks = TaskGroup::new();
+    let monitor = ServerBitcoinRpcMonitor::new(rpc.into_dyn(), Duration::from_mins(1), &tasks);
+    let mut updates = monitor.subscribe_status();
+    updates.changed().await.unwrap();
+
+    // An unchanged tip should not repeatedly trigger pending receive scans.
+    fallback.state.lock().unwrap().count = 101;
+    let mut wait = std::pin::pin!(monitor.wait_for_block_count(101..));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), &mut wait)
+            .await
+            .is_err()
+    );
+    assert_eq!(primary.calls("count"), 1);
+    assert_eq!(fallback.calls("count"), 0);
+    assert!(!updates.has_changed().unwrap());
+
+    primary.state.lock().unwrap().fail_count = true;
+    fallback.state.lock().unwrap().fail_count = true;
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), &mut wait)
+            .await
+            .is_err()
+    );
+    assert!(monitor.status().is_none());
+
+    primary.state.lock().unwrap().fail_count = false;
+    primary.state.lock().unwrap().count = 101;
+    tokio::time::timeout(Duration::from_secs(5), wait)
+        .await
+        .expect("a short propagation delay should not cost a full poll interval");
+    assert_eq!(monitor.status().unwrap().block_count, 101);
+    tasks
+        .shutdown_join_all(Duration::from_secs(1))
+        .await
+        .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn monitor_returns_to_periodic_polls_if_the_backend_stays_behind() {
+    let (rpc, primary, _) = hybrid();
+    let tasks = TaskGroup::new();
+    let monitor = ServerBitcoinRpcMonitor::new(rpc.into_dyn(), Duration::from_mins(1), &tasks);
+    monitor.subscribe_status().changed().await.unwrap();
+
+    let mut wait = std::pin::pin!(monitor.wait_for_block_count(101..));
+    assert!(
+        tokio::time::timeout(Duration::from_secs(190), &mut wait)
+            .await
+            .is_err()
+    );
+    let reads = primary.calls("count");
+    assert!(reads < 16, "{reads} polls in the first three minutes");
+    assert!(
+        tokio::time::timeout(Duration::from_mins(2), &mut wait)
+            .await
+            .is_err()
+    );
+    assert_eq!(primary.calls("count") - reads, 2);
+
+    tasks
+        .shutdown_join_all(Duration::from_secs(1))
+        .await
+        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), wait)
+            .await
+            .is_err()
+    );
+}
