@@ -24,7 +24,9 @@ use fedimint_logging::LOG_TEST;
 use fedimint_testing::API_AUTH;
 use fedimint_testing::btc::BitcoinTest;
 use fedimint_testing::fixtures::Fixtures;
-use fedimint_walletv2_client::db::NextOutputIndexKey;
+use fedimint_walletv2_client::db::{
+    AddressSearchProgressKey, NextOutputIndexKey, ValidAddressIndexKey, ValidAddressIndexPrefix,
+};
 use fedimint_walletv2_client::events::{
     ReceivePaymentEvent, ReceivePaymentUpdateEvent, SendPaymentEvent, SendPaymentStatus,
     SendPaymentUpdateEvent,
@@ -1103,6 +1105,100 @@ async fn count_operations(client: &ClientHandleArc) -> usize {
         .paginate_operations_rev(100, None)
         .await
         .len()
+}
+
+/// Waits until the search for the address index after `known` indices has saved
+/// how far it has got, or has ended.
+async fn await_address_search_progress(module_db: &Database, known: usize) {
+    loop {
+        let mut dbtx = module_db.begin_transaction_nc().await;
+
+        if dbtx.get_value(&AddressSearchProgressKey).await.is_some()
+            || known < address_indices(module_db).await.len()
+        {
+            return;
+        }
+
+        sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn await_address_indices(module_db: &Database, count: usize) -> Vec<u64> {
+    loop {
+        let indices = address_indices(module_db).await;
+
+        if count <= indices.len() {
+            return indices;
+        }
+
+        sleep(Duration::from_millis(100)).await;
+    }
+}
+
+async fn address_indices(module_db: &Database) -> Vec<u64> {
+    module_db
+        .begin_transaction_nc()
+        .await
+        .find_by_prefix(&ValidAddressIndexPrefix)
+        .await
+        .map(|(ValidAddressIndexKey(index), ())| index)
+        .collect()
+        .await
+}
+
+/// A client that stops during the search for its first address, and again
+/// during the one after a deposit, claims the deposits to both addresses.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_address_search_survives_restarts() -> anyhow::Result<()> {
+    let fixtures = fixtures();
+    let fed = fixtures.new_fed_not_degraded().await;
+    let bitcoin = fixtures.bitcoin();
+    let other_client = fed.new_client().await;
+
+    initialize_consensus(&other_client, &bitcoin).await?;
+
+    let db: Database = MemDatabase::new().into();
+    let mut client = fed.join_client_with_db(db.clone(), root_secret()).await;
+    let wallet_module_id = client
+        .get_first_instance(&KIND)
+        .expect("the fixture federation runs walletv2");
+    let (module_db, _) = db.with_prefix_module_id(wallet_module_id);
+
+    for deposits in 0..2 {
+        await_address_search_progress(&module_db, deposits).await;
+        close(client).await;
+
+        client = fed.open_client_with_db(db.clone(), root_secret()).await;
+        await_address_indices(&module_db, deposits + 1).await;
+        assert_eq!(
+            module_db
+                .begin_transaction_nc()
+                .await
+                .get_value(&AddressSearchProgressKey)
+                .await,
+            None,
+            "the progress is removed with the end of the search"
+        );
+
+        let address = client
+            .get_first_module::<WalletClientModule>()?
+            .receive()
+            .await;
+        bitcoin
+            .send_and_mine_block(&address, Amount::from_int_btc(1))
+            .await;
+        await_finality_delay(&other_client, &bitcoin).await?;
+        await_federation_total_value(
+            &other_client,
+            Amount::from_sat(99_000_000 * (deposits as u64 + 1)),
+        )
+        .await?;
+    }
+
+    client.wait_for_all_active_state_machines().await;
+    assert_eq!(count_operations(&client).await, 2);
+
+    Ok(())
 }
 
 /// A deposit that an earlier scan passed over without claiming it is claimed

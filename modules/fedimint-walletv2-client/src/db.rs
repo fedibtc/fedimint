@@ -8,6 +8,9 @@ use strum_macros::EnumIter;
 pub enum DbKeyPrefix {
     NextOutputIndex = 0x31,
     ValidAddressIndex = 0x32,
+    /// Taken from the range `0xb0..=0xcf`, which is set aside for external
+    /// use, so that it can't clash with a prefix added upstream
+    AddressSearchProgress = 0xb0,
 }
 
 impl std::fmt::Display for DbKeyPrefix {
@@ -40,4 +43,23 @@ pub struct ValidAddressIndexPrefix;
 impl_db_lookup!(
     key = ValidAddressIndexKey,
     query_prefix = ValidAddressIndexPrefix
+);
+
+/// How far the search for the next valid address index has got. It only exists
+/// while a search is under way.
+#[derive(Clone, Debug, Encodable, Decodable, Serialize)]
+pub struct AddressSearchProgressKey;
+
+/// Every index from `start_index` up to but not including `next_index` was
+/// tried and is not valid.
+#[derive(Clone, Debug, PartialEq, Eq, Encodable, Decodable, Serialize)]
+pub struct AddressSearchProgress {
+    pub start_index: u64,
+    pub next_index: u64,
+}
+
+impl_db_record!(
+    key = AddressSearchProgressKey,
+    value = AddressSearchProgress,
+    db_prefix = DbKeyPrefix::AddressSearchProgress
 );

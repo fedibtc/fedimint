@@ -23,7 +23,10 @@ use std::time::Duration;
 use api::WalletFederationApi;
 use bitcoin::address::NetworkUnchecked;
 use bitcoin::{Address, ScriptBuf};
-use db::{NextOutputIndexKey, ValidAddressIndexKey, ValidAddressIndexPrefix};
+use db::{
+    AddressSearchProgress, AddressSearchProgressKey, NextOutputIndexKey, ValidAddressIndexKey,
+    ValidAddressIndexPrefix,
+};
 use events::{ReceivePaymentEvent, SendPaymentEvent};
 use fedimint_api_client::api::{DynModuleApi, FederationError, FederationResult};
 use fedimint_client::DynGlobalClientContext;
@@ -946,33 +949,17 @@ impl WalletClientModule {
 
     /// Find the next valid index starting from (and including) `start_index`.
     ///
-    /// Only ~1/65536 indices are valid, so the search is CPU-bound and may scan
-    /// many indices before finding one. The scan runs in bounded batches and
-    /// yields to the executor between them, so it does not stall the runtime —
-    /// important on wasm, which is single-threaded. It stops and returns `None`
-    /// once the task group begins shutting down.
+    /// Returns `None` once the task group begins shutting down.
     async fn next_valid_index(&self, start_index: u64, handle: &TaskHandle) -> Option<u64> {
-        /// Indices to scan per batch before yielding to the executor.
-        const SCAN_BATCH: u64 = 256;
-
         let pks_hash = self.cfg.bitcoin_pks.consensus_hash();
 
-        let mut index = start_index;
-
-        while !handle.is_shutting_down() {
-            for _ in 0..SCAN_BATCH {
-                if is_potential_receive(&self.derive_address(index).script_pubkey(), &pks_hash) {
-                    return Some(index);
-                }
-
-                index += 1;
-            }
-
-            // Hand control back to the executor between batches.
-            sleep(Duration::ZERO).await;
-        }
-
-        None
+        search_valid_index(
+            &self.db,
+            start_index,
+            |index| is_potential_receive(&self.derive_address(index).script_pubkey(), &pks_hash),
+            || handle.is_shutting_down(),
+        )
+        .await
     }
 
     /// Issue ecash for an unspent output with a given fee.
@@ -1135,6 +1122,7 @@ impl WalletClientModule {
                 let mut dbtx = module.db.begin_transaction().await;
                 dbtx.insert_new_entry(&ValidAddressIndexKey(index), &())
                     .await;
+                dbtx.remove_entry(&AddressSearchProgressKey).await;
                 dbtx.commit_tx().await;
             }
 
@@ -1221,6 +1209,8 @@ impl WalletClientModule {
                     let mut dbtx = self.db.begin_transaction().await;
 
                     dbtx.insert_entry(&ValidAddressIndexKey(index), &()).await;
+
+                    dbtx.remove_entry(&AddressSearchProgressKey).await;
 
                     dbtx.commit_tx_result().await?;
 
@@ -1346,6 +1336,75 @@ impl WalletClientModule {
 
         Ok(true)
     }
+}
+
+/// Indices the address search tries before it yields to the executor.
+const SEARCH_BATCH: u64 = 256;
+
+/// Indices the address search tries before it saves how far it has got. That
+/// takes one to a few seconds in a browser, which is what a restart can lose.
+const SEARCH_SAVE_INTERVAL: u64 = 8 * SEARCH_BATCH;
+
+/// Find the first index from (and including) `start_index` that `is_valid`
+/// accepts.
+///
+/// Only ~1/65536 indices are valid, so the search is CPU-bound and may try
+/// many indices before finding one. It runs in bounded batches and yields to
+/// the executor between them, so it does not stall the runtime, which is
+/// important on wasm, where there is a single thread. It stops and returns
+/// `None` once `is_stopping`.
+///
+/// The search can take longer than the app stays open, so it saves how far it
+/// has got, and a search from the same `start_index` goes on from there. The
+/// caller removes [`AddressSearchProgressKey`] when it stores the index found.
+async fn search_valid_index(
+    db: &Database,
+    start_index: u64,
+    is_valid: impl Fn(u64) -> bool,
+    is_stopping: impl Fn() -> bool,
+) -> Option<u64> {
+    let progress = db
+        .begin_transaction_nc()
+        .await
+        .get_value(&AddressSearchProgressKey)
+        .await;
+
+    let mut index = match progress {
+        Some(progress) if progress.start_index == start_index => progress.next_index,
+        _ => start_index,
+    };
+
+    while !is_stopping() {
+        for _ in 0..SEARCH_BATCH {
+            if is_valid(index) {
+                return Some(index);
+            }
+
+            index += 1;
+        }
+
+        if (index - start_index).is_multiple_of(SEARCH_SAVE_INTERVAL) {
+            let mut dbtx = db.begin_transaction().await;
+
+            dbtx.insert_entry(
+                &AddressSearchProgressKey,
+                &AddressSearchProgress {
+                    start_index,
+                    next_index: index,
+                },
+            )
+            .await;
+
+            if let Err(error) = dbtx.commit_tx_result().await {
+                warn!(target: LOG_CLIENT_MODULE_WALLETV2, "Failed to save the address search progress: {error}");
+            }
+        }
+
+        // Hand control back to the executor between batches.
+        sleep(Duration::ZERO).await;
+    }
+
+    None
 }
 
 /// A failure to send an on-chain payment.

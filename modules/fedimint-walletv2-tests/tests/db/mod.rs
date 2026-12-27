@@ -15,7 +15,8 @@ use fedimint_testing::db::{
 };
 use fedimint_walletv2_client::WalletClientModule;
 use fedimint_walletv2_client::db::{
-    self, NextOutputIndexKey, ValidAddressIndexKey, ValidAddressIndexPrefix,
+    self, AddressSearchProgressKey, NextOutputIndexKey, ValidAddressIndexKey,
+    ValidAddressIndexPrefix,
 };
 use fedimint_walletv2_common::{FederationWallet, TxInfo, WalletCommonInit};
 use fedimint_walletv2_server::db::{
@@ -454,6 +455,14 @@ async fn test_client_db_migrations() -> anyhow::Result<()> {
                             indices == vec![0, 1],
                             "both seeded valid address indices must round-trip unchanged, \
                              got {indices:?}"
+                        );
+                    }
+                    db::DbKeyPrefix::AddressSearchProgress => {
+                        let progress = dbtx.get_value(&AddressSearchProgressKey).await;
+
+                        ensure!(
+                            progress.is_none(),
+                            "the snapshot has no search under way, got {progress:?}"
                         );
                     }
                 }

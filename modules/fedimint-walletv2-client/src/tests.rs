@@ -1,10 +1,14 @@
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 use bitcoin::hashes::Hash;
 use bitcoin::{Address, Amount, Network, OutPoint, ScriptBuf, Txid, WScriptHash};
+use fedimint_core::db::mem_impl::MemDatabase;
+use fedimint_core::db::{Database, IDatabaseTransactionOpsCoreTyped};
 use fedimint_walletv2_common::{MempoolVisibility, PendingOutput, PendingOutputs};
 
-use super::{ReceiveProgress, owned_receive_progress};
+use super::db::{AddressSearchProgress, AddressSearchProgressKey};
+use super::{ReceiveProgress, SEARCH_SAVE_INTERVAL, owned_receive_progress, search_valid_index};
 
 fn script(byte: u8) -> ScriptBuf {
     ScriptBuf::new_p2wsh(&WScriptHash::from_byte_array([byte; 32]))
@@ -84,4 +88,92 @@ fn no_deposits_keep_the_mempool_visibility_they_were_read_with() {
         assert!(progress.deposits.is_empty());
         assert_eq!(progress.mempool_visibility, mempool_visibility);
     }
+}
+
+/// Searches for `valid` and stops after about `max_tries` tries. Returns the
+/// index found and the ones tried.
+async fn search(
+    db: &Database,
+    start_index: u64,
+    valid: u64,
+    max_tries: u64,
+) -> (Option<u64>, Vec<u64>) {
+    let tried = RefCell::new(Vec::new());
+
+    let found = search_valid_index(
+        db,
+        start_index,
+        |index| {
+            tried.borrow_mut().push(index);
+            index == valid
+        },
+        || max_tries <= tried.borrow().len() as u64,
+    )
+    .await;
+
+    (found, tried.into_inner())
+}
+
+async fn saved_progress(db: &Database) -> Option<AddressSearchProgress> {
+    db.begin_transaction_nc()
+        .await
+        .get_value(&AddressSearchProgressKey)
+        .await
+}
+
+#[tokio::test]
+async fn an_address_search_cut_short_goes_on_where_it_was_saved() {
+    let start = 7;
+
+    // At, right before and right after a save, and in between.
+    for tries in [
+        1,
+        SEARCH_SAVE_INTERVAL,
+        SEARCH_SAVE_INTERVAL + 1,
+        SEARCH_SAVE_INTERVAL + 2,
+        3 * SEARCH_SAVE_INTERVAL + 500,
+    ] {
+        let valid = start + tries - 1;
+        let db: Database = MemDatabase::new().into();
+        let mut runs = 0;
+
+        loop {
+            // Each run gets a bit further than one save.
+            let (found, tried) = search(&db, start, valid, SEARCH_SAVE_INTERVAL + 300).await;
+
+            assert_eq!(
+                tried.first(),
+                Some(&(start + runs * SEARCH_SAVE_INTERVAL)),
+                "a run goes on from the last save"
+            );
+            assert!(tried.is_sorted_by(|a, b| a + 1 == *b));
+
+            if let Some(found) = found {
+                assert_eq!(found, valid);
+                break;
+            }
+
+            runs += 1;
+            assert_eq!(
+                saved_progress(&db).await,
+                Some(AddressSearchProgress {
+                    start_index: start,
+                    next_index: start + runs * SEARCH_SAVE_INTERVAL,
+                })
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_address_search_ignores_the_progress_of_another_one() {
+    let db: Database = MemDatabase::new().into();
+
+    let (found, _) = search(&db, 0, u64::MAX, 2 * SEARCH_SAVE_INTERVAL).await;
+    assert_eq!(found, None);
+    assert!(saved_progress(&db).await.is_some());
+
+    let (found, tried) = search(&db, 10, 12, u64::MAX).await;
+    assert_eq!(found, Some(12));
+    assert_eq!(tried, vec![10, 11, 12]);
 }
