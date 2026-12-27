@@ -292,6 +292,106 @@ async fn send_fee_quote_matches_actual_fee() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A quote counts exactly the inputs and change that finalizing would create,
+/// also when it consolidates notes, adds notes, or leaves only change.
+#[tokio::test(flavor = "multi_thread")]
+async fn quote_equals_created_inputs_and_outputs() -> anyhow::Result<()> {
+    let fed = fixtures().new_fed_degraded().await;
+    let client = fed.new_client().await;
+    let mint = client.get_first_module::<MintClientModule>()?;
+    let mut consolidated = false;
+
+    for round in 0..12u64 {
+        issue_ecash(&client, Amount::from_msats(1_000_000 + 1_023 * round)).await?;
+        client.wait_for_all_active_state_machines().await;
+
+        for (input, output) in [
+            (0, 1),
+            (0, 1_000),
+            (0, 777_777),
+            (1, 0),
+            (5_000, 4_999),
+            (3_333_333, 0),
+            (1_000, 654_321),
+            (0, u64::MAX / 2),
+        ] {
+            let (input, output) = (Amount::from_msats(input), Amount::from_msats(output));
+            let operation_id = OperationId::new_random();
+            let unit = AmountUnit::BITCOIN;
+
+            let mut dbtx = mint.db.begin_transaction_nc().await;
+            let created = ClientModule::create_final_inputs_and_outputs(
+                &*mint,
+                &mut dbtx.to_ref_nc(),
+                operation_id,
+                unit,
+                input,
+                output,
+            )
+            .await;
+            dbtx.ignore_uncommitted();
+            drop(dbtx);
+
+            let mut dbtx = mint.db.begin_transaction_nc().await;
+            let quote = ClientModule::quote_final_inputs_and_outputs(
+                &*mint,
+                &mut dbtx.to_ref_nc(),
+                operation_id,
+                unit,
+                input,
+                output,
+            )
+            .await;
+            dbtx.ignore_uncommitted();
+            drop(dbtx);
+
+            let (inputs, outputs) = match created {
+                Ok(created) => created,
+                Err(error) => {
+                    assert_eq!(quote.unwrap_err().to_string(), error.to_string());
+                    continue;
+                }
+            };
+            let quote = quote?;
+            consolidated |= input > output && !inputs.inputs().is_empty();
+
+            let sum = |amounts: Vec<Amounts>| -> Amount {
+                amounts.iter().map(Amounts::get_bitcoin).sum()
+            };
+            assert_eq!(
+                [
+                    quote.input_amount.get_bitcoin(),
+                    quote.input_fee.get_bitcoin(),
+                    quote.output_amount.get_bitcoin(),
+                    quote.output_fee.get_bitcoin(),
+                ],
+                [
+                    sum(inputs.inputs().iter().map(|i| i.amounts.clone()).collect()),
+                    sum(inputs
+                        .inputs()
+                        .iter()
+                        .map(|i| mint.input_fee(&i.amounts, &i.input).unwrap())
+                        .collect()),
+                    sum(outputs
+                        .outputs()
+                        .iter()
+                        .map(|o| o.amounts.clone())
+                        .collect()),
+                    sum(outputs
+                        .outputs()
+                        .iter()
+                        .map(|o| mint.output_fee(&o.amounts, &o.output).unwrap())
+                        .collect()),
+                ],
+                "round {round}: {input} in, {output} out"
+            );
+        }
+    }
+    assert!(consolidated, "no round had notes to consolidate");
+
+    Ok(())
+}
+
 /// An empty wallet cannot fund a send, and the fee quote says so with the
 /// insufficient-funds condition rather than as a failure of the mint module,
 /// which is what lets the "send everything" helpers probe a smaller amount.

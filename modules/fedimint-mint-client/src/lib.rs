@@ -1085,6 +1085,9 @@ impl Context for MintClientContext {
     const KIND: Option<ModuleKind> = Some(KIND);
 }
 
+/// How many notes of each denomination the change of a transaction aims for
+const CHANGE_NOTES_PER_DENOMINATION: u16 = 2;
+
 #[apply(async_trait_maybe_send!)]
 impl ClientModule for MintClientModule {
     type Init = MintClientInit;
@@ -1167,8 +1170,8 @@ impl ClientModule for MintClientModule {
         dbtx: &mut DatabaseTransaction<'_>,
         operation_id: OperationId,
         unit: AmountUnit,
-        mut input_amount: Amount,
-        mut output_amount: Amount,
+        input_amount: Amount,
+        output_amount: Amount,
     ) -> Result<
         (
             ClientInputBundle<MintInput, MintClientStateMachines>,
@@ -1176,55 +1179,54 @@ impl ClientModule for MintClientModule {
         ),
         ClientModuleError,
     > {
-        let consolidation_inputs = self
-            .consolidate_notes(dbtx)
-            .await
-            .map_err(ClientModuleError::other)?;
-
-        if unit != AmountUnit::BITCOIN {
-            return Err(ClientModuleError::other("Module can only handle Bitcoin"));
-        }
-
-        input_amount += consolidation_inputs
-            .iter()
-            .map(|input| input.0.amounts.get_bitcoin())
-            .sum();
-
-        output_amount += consolidation_inputs
-            .iter()
-            .map(|input| self.cfg.fee_consensus.fee(input.0.amounts.get_bitcoin()))
-            .sum();
-
-        let additional_inputs = self
-            .create_sufficient_input(dbtx, output_amount.saturating_sub(input_amount))
+        let (inputs, change) = self
+            .select_inputs_and_change(dbtx, unit, input_amount, output_amount)
             .await?;
 
-        input_amount += additional_inputs
-            .iter()
-            .map(|input| input.0.amounts.get_bitcoin())
-            .sum();
-
-        output_amount += additional_inputs
-            .iter()
-            .map(|input| self.cfg.fee_consensus.fee(input.0.amounts.get_bitcoin()))
-            .sum();
-
         let outputs = self
-            .create_output(
-                dbtx,
-                operation_id,
-                2,
-                input_amount.saturating_sub(output_amount),
-            )
+            .create_output(dbtx, operation_id, CHANGE_NOTES_PER_DENOMINATION, change)
             .await;
 
-        Ok((
-            create_bundle_for_inputs(
-                [consolidation_inputs, additional_inputs].concat(),
-                operation_id,
+        Ok((create_bundle_for_inputs(inputs, operation_id), outputs))
+    }
+
+    async fn quote_final_inputs_and_outputs(
+        &self,
+        dbtx: &mut DatabaseTransaction<'_>,
+        _operation_id: OperationId,
+        unit: AmountUnit,
+        input_amount: Amount,
+        output_amount: Amount,
+    ) -> Result<FeeQuoteRequest, ClientModuleError> {
+        let (inputs, change) = self
+            .select_inputs_and_change(dbtx, unit, input_amount, output_amount)
+            .await?;
+
+        // The change is only counted: blinding its notes is slow and a quote
+        // throws them away.
+        let change = self
+            .change_denominations(dbtx, CHANGE_NOTES_PER_DENOMINATION, change)
+            .await;
+        let fee = |amount| self.cfg.fee_consensus.fee(amount);
+
+        Ok(FeeQuoteRequest {
+            input_amount: Amounts::new_bitcoin(
+                inputs.iter().map(|(i, _)| i.amounts.get_bitcoin()).sum(),
             ),
-            outputs,
-        ))
+            output_amount: Amounts::new_bitcoin(change.total_amount()),
+            input_fee: Amounts::new_bitcoin(
+                inputs
+                    .iter()
+                    .map(|(i, _)| fee(i.amounts.get_bitcoin()))
+                    .sum(),
+            ),
+            output_fee: Amounts::new_bitcoin(
+                change
+                    .iter()
+                    .map(|(amount, count)| fee(amount) * count as u64)
+                    .sum(),
+            ),
+        })
     }
 
     async fn await_primary_module_output(
@@ -1543,6 +1545,72 @@ impl MintClientModule {
             .await
     }
 
+    /// Chooses the notes that balance a transaction (the ones to consolidate
+    /// and the ones to add), takes them out of the wallet and returns them with
+    /// the amount that is left for change.
+    async fn select_inputs_and_change(
+        &self,
+        dbtx: &mut DatabaseTransaction<'_>,
+        unit: AmountUnit,
+        mut input_amount: Amount,
+        mut output_amount: Amount,
+    ) -> Result<(Vec<(ClientInput<MintInput>, SpendableNote)>, Amount), ClientModuleError> {
+        let consolidation_inputs = self
+            .consolidate_notes(dbtx)
+            .await
+            .map_err(ClientModuleError::other)?;
+
+        if unit != AmountUnit::BITCOIN {
+            return Err(ClientModuleError::other("Module can only handle Bitcoin"));
+        }
+
+        input_amount += consolidation_inputs
+            .iter()
+            .map(|input| input.0.amounts.get_bitcoin())
+            .sum();
+
+        output_amount += consolidation_inputs
+            .iter()
+            .map(|input| self.cfg.fee_consensus.fee(input.0.amounts.get_bitcoin()))
+            .sum();
+
+        let additional_inputs = self
+            .create_sufficient_input(dbtx, output_amount.saturating_sub(input_amount))
+            .await?;
+
+        input_amount += additional_inputs
+            .iter()
+            .map(|input| input.0.amounts.get_bitcoin())
+            .sum();
+
+        output_amount += additional_inputs
+            .iter()
+            .map(|input| self.cfg.fee_consensus.fee(input.0.amounts.get_bitcoin()))
+            .sum();
+
+        Ok((
+            [consolidation_inputs, additional_inputs].concat(),
+            input_amount.saturating_sub(output_amount),
+        ))
+    }
+
+    /// Change layout: carve notes out of `exact_amount`, paying each note's
+    /// own fee from that same value (the leftover below a note's fee is dust).
+    async fn change_denominations(
+        &self,
+        dbtx: &mut DatabaseTransaction<'_>,
+        notes_per_denomination: u16,
+        exact_amount: Amount,
+    ) -> TieredCounts {
+        represent_amount(
+            exact_amount,
+            &self.get_note_counts_by_denomination(dbtx).await,
+            &self.cfg.tbs_pks,
+            notes_per_denomination,
+            &self.cfg.fee_consensus,
+        )
+    }
+
     // TODO: put "notes per denomination" default into cfg
     /// Creates a mint output close to the given `amount`, issuing e-cash
     /// notes such that the client holds `notes_per_denomination` notes of each
@@ -1558,15 +1626,9 @@ impl MintClientModule {
             return ClientOutputBundle::new(vec![], vec![]);
         }
 
-        // Change layout: carve notes out of `exact_amount`, paying each note's
-        // own fee from that same value (the leftover below a note's fee is dust).
-        let denominations = represent_amount(
-            exact_amount,
-            &self.get_note_counts_by_denomination(dbtx).await,
-            &self.cfg.tbs_pks,
-            notes_per_denomination,
-            &self.cfg.fee_consensus,
-        );
+        let denominations = self
+            .change_denominations(dbtx, notes_per_denomination, exact_amount)
+            .await;
 
         self.create_output_for_denominations(dbtx, operation_id, denominations)
             .await
