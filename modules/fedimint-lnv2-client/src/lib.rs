@@ -45,8 +45,9 @@ use fedimint_core::module::{
 use fedimint_core::secp256k1::SECP256K1;
 use fedimint_core::task::TaskGroup;
 use fedimint_core::time::duration_since_epoch;
+use fedimint_core::util::backoff_util::api_networking_backoff;
 use fedimint_core::util::{FmtCompact as _, SafeUrl};
-use fedimint_core::{Amount, PeerId, apply, async_trait_maybe_send, runtime};
+use fedimint_core::{Amount, PeerId, apply, async_trait_maybe_send, runtime, util};
 use fedimint_derive_secret::{ChildId, DerivableSecret};
 use fedimint_lnv2_common::config::LightningClientConfig;
 use fedimint_lnv2_common::contracts::{IncomingContract, OutgoingContract, PaymentImage};
@@ -54,7 +55,7 @@ use fedimint_lnv2_common::gateway_api::{
     GatewayConnection, MAX_INVOICE_EXPIRY_SECS, PaymentFee, RealGatewayConnection, RoutingInfo,
 };
 use fedimint_lnv2_common::{
-    Bolt11InvoiceDescription, GatewayApi, KIND, LightningCommonInit, LightningInvoice,
+    Bolt11InvoiceDescription, ContractId, GatewayApi, KIND, LightningCommonInit, LightningInvoice,
     LightningModuleTypes, LightningOutput, LightningOutputV0, lnurl, tweak,
 };
 use fedimint_logging::LOG_CLIENT_MODULE_LNV2;
@@ -65,12 +66,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use strum::IntoEnumIterator as _;
 use thiserror::Error;
+use tokio::sync::watch;
 use tpe::{AggregateDecryptionKey, AggregatePublicKey, derive_agg_dk};
 use tracing::warn;
 
 use crate::api::LightningFederationApi;
 use crate::events::SendPaymentEvent;
-use crate::receive_sm::{ReceiveSMCommon, ReceiveSMState, ReceiveStateMachine};
+use crate::receive_sm::{ReceivePolls, ReceiveSMCommon, ReceiveSMState, ReceiveStateMachine};
 use crate::send_sm::{SendSMCommon, SendSMState, SendStateMachine};
 
 /// Number of blocks until outgoing lightning contracts times out and user
@@ -316,6 +318,8 @@ pub struct LightningClientContext {
     federation_id: FederationId,
     gateway_conn: Arc<dyn GatewayConnection + Send + Sync>,
     pub(crate) client_ctx: ClientContext<LightningClientModule>,
+    pub(crate) funded_contract: watch::Receiver<Option<ContractId>>,
+    pub(crate) receive_polls: Arc<ReceivePolls>,
 }
 
 impl Context for LightningClientContext {
@@ -332,6 +336,13 @@ pub struct LightningClientModule {
     keypair: Keypair,
     lnurl_keypair: Keypair,
     gateway_conn: Arc<dyn GatewayConnection + Send + Sync>,
+    /// The funded contract whose receive has yet to notice, see
+    /// [`Self::receive_funded_contracts`]
+    funded_contract: watch::Sender<Option<ContractId>>,
+    receive_polls: Arc<ReceivePolls>,
+    /// Set in [`ClientModule::start`], tasks spawned earlier must wait for it
+    /// before they use the rest of the client
+    started: watch::Sender<bool>,
     #[allow(unused)] // The field is only used by the cli feature
     admin_auth: Option<ApiAuth>,
 }
@@ -349,7 +360,13 @@ impl ClientModule for LightningClientModule {
             federation_id: self.federation_id,
             gateway_conn: self.gateway_conn.clone(),
             client_ctx: self.client_ctx.clone(),
+            funded_contract: self.funded_contract.subscribe(),
+            receive_polls: self.receive_polls.clone(),
         }
+    }
+
+    async fn start(&self) {
+        self.started.send_replace(true);
     }
 
     fn input_fee(
@@ -411,10 +428,13 @@ impl LightningClientModule {
                 .child_key(ChildId(1))
                 .to_secp_key(SECP256K1),
             gateway_conn,
+            funded_contract: watch::Sender::new(None),
+            receive_polls: Arc::default(),
+            started: watch::Sender::new(false),
             admin_auth,
         };
 
-        module.spawn_receive_lnurl_task(custom_meta_fn, task_group, client_span);
+        module.spawn_receive_funded_contracts_task(custom_meta_fn, task_group, client_span);
 
         module.spawn_gateway_map_update_task(task_group, client_span);
 
@@ -1122,7 +1142,11 @@ impl LightningClientModule {
         // Quoting the claim against this federation's fee consensus is exact, where a
         // fixed floor is either too permissive or too strict depending on how the
         // federation is configured.
-        if !self.is_worth_claiming(contract_amount).await {
+        if !self
+            .is_worth_claiming(contract_amount)
+            .await
+            .unwrap_or(false)
+        {
             return Err(ReceiveError::AmountTooSmall);
         }
 
@@ -1225,13 +1249,15 @@ impl LightningClientModule {
     /// actual claim - the lightning input fee at this federation's fee
     /// consensus, the change the primary module has to mint, and the
     /// sub-denomination remainder that cannot be minted at all - rather than
-    /// assuming a floor. A quote that fails outright is the same verdict: the
+    /// assuming a floor. A quote that lacks funds is the same verdict: the
     /// claim spends the contract as the transaction's only input, so a fee
     /// larger than the contract leaves a transaction that cannot be balanced.
-    async fn is_worth_claiming(&self, amount: Amount) -> bool {
+    /// Any other error says nothing about the contract.
+    async fn is_worth_claiming(&self, amount: Amount) -> Result<bool, TransactionSubmitError> {
         match self.receive_fee_quote(amount).await {
-            Ok(quote) => quote.total().get_bitcoin() < amount,
-            Err(_) => false,
+            Ok(quote) => Ok(quote.total().get_bitcoin() < amount),
+            Err(err) if err.is_insufficient_funds() => Ok(false),
+            Err(err) => Err(err),
         }
     }
 
@@ -1367,14 +1393,30 @@ impl LightningClientModule {
             state: ReceiveSMState::Pending,
         });
 
-        // this may only fail if the operation id is already in use, in which case we
-        // ignore the error such that the method is idempotent
+        let receive_sm = self.client_ctx.make_dyn_state(receive_sm);
+
+        // A failed commit is retried until it succeeds. The closure may only fail if
+        // the operation id is already in use, in which case we ignore the error such
+        // that the method is idempotent
         self.client_ctx
-            .manual_operation_start(
-                operation_id,
-                LightningCommonInit::KIND.as_str(),
-                operation_meta,
-                vec![self.client_ctx.make_dyn_state(receive_sm)],
+            .module_db()
+            .autocommit(
+                |dbtx, _| {
+                    let operation_meta = operation_meta.clone();
+                    let receive_sm = receive_sm.clone();
+                    Box::pin(async move {
+                        self.client_ctx
+                            .manual_operation_start_dbtx(
+                                dbtx,
+                                operation_id,
+                                LightningCommonInit::KIND.as_str(),
+                                operation_meta,
+                                vec![receive_sm],
+                            )
+                            .await
+                    })
+                },
+                None,
             )
             .await
             .ok();
@@ -1499,7 +1541,7 @@ impl LightningClientModule {
         )))
     }
 
-    fn spawn_receive_lnurl_task(
+    fn spawn_receive_funded_contracts_task(
         &self,
         custom_meta_fn: Arc<dyn Fn() -> Value + Send + Sync>,
         task_group: &TaskGroup,
@@ -1510,17 +1552,26 @@ impl LightningClientModule {
 
         task_group.spawn_cancellable_with_span(
             client_span.clone(),
-            "receive_lnurl_task",
+            "receive_funded_contracts_task",
             async move {
+                module
+                    .started
+                    .subscribe()
+                    .wait_for(|started| *started)
+                    .await
+                    .expect("The module holds the sender");
                 api.wait_for_initialized_connections().await;
                 loop {
-                    module.receive_lnurl(custom_meta_fn()).await;
+                    module.receive_funded_contracts(custom_meta_fn()).await;
                 }
             },
         );
     }
 
-    async fn receive_lnurl(&self, custom_meta: Value) {
+    /// Reads the next incoming contracts the federation funded, wakes the
+    /// receives of those we already wait for, and starts a receive for the
+    /// others that are ours.
+    async fn receive_funded_contracts(&self, custom_meta: Value) {
         // Read the stream cursor with a short-lived transaction. It must NOT stay open
         // across the long-poll below: RocksDB's optimistic transactions validate a
         // commit against bounded memtable history, so a transaction held open
@@ -1546,49 +1597,16 @@ impl LightningClientModule {
             .await;
 
         for contract in &contracts {
-            // The stream carries every incoming contract the federation funded, and
-            // anyone can address one to a published lnurl key. Check that it is ours
-            // before quoting - recovering the keys is local arithmetic, the quote
-            // reads the wallet - and skip the contracts the claim fee would swallow,
-            // so that unsolicited dust never becomes an operation in the first place.
-            let keys = runtime::spawn_blocking({
-                let sk = self.lnurl_keypair.secret_key();
-                let tpe_agg_pk = self.cfg.tpe_agg_pk;
-                let contract = contract.clone();
+            let operation_id = OperationId::from_encodable(contract);
 
-                move || recover_contract_keys(sk, &tpe_agg_pk, &contract)
-            })
-            .await;
-
-            if keys.is_none() {
-                continue;
-            }
-
-            if !self.is_worth_claiming(contract.commitment.amount).await {
-                warn!(
-                    target: LOG_CLIENT_MODULE_LNV2,
-                    amount = %contract.commitment.amount,
-                    "Ignoring incoming contract, its amount does not cover the claim fee"
-                );
-
-                continue;
-            }
-
-            if let Some(operation_id) = self
-                .receive_incoming_contract(
-                    self.lnurl_keypair.secret_key(),
-                    contract.clone(),
-                    LightningOperationMeta::LnurlReceive(LnurlReceiveOperationMeta {
-                        contract: contract.clone(),
-                        custom_meta: custom_meta.clone(),
-                    }),
-                )
-                .await
+            if !self.client_ctx.operation_exists(operation_id).await
+                && !self.start_receive(contract, custom_meta.clone()).await
             {
-                self.await_final_receive_operation_state(operation_id)
-                    .await
-                    .ok();
+                continue;
             }
+
+            self.wake_receive(operation_id, contract.contract_id())
+                .await;
         }
 
         // Advance the cursor in its own short transaction. This is the only writer of
@@ -1605,6 +1623,87 @@ impl LightningClientModule {
             .await;
 
         dbtx.commit_tx().await;
+    }
+
+    /// Starts a receive for a funded contract nobody waits for yet, if it is
+    /// paid to our lnurl or to an invoice that another client with our secret
+    /// created, such as this wallet before it was restored. Returns whether it
+    /// did.
+    async fn start_receive(&self, contract: &IncomingContract, custom_meta: Value) -> bool {
+        // The stream carries every incoming contract the federation funded, and
+        // anyone can address one to a published lnurl key. Check that it is ours
+        // before quoting - recovering the keys is local arithmetic, the quote
+        // reads the wallet - and skip the contracts the claim fee would swallow,
+        // so that unsolicited dust never becomes an operation in the first place.
+        let sk = runtime::spawn_blocking({
+            let sks = [self.lnurl_keypair, self.keypair].map(|keypair| keypair.secret_key());
+            let tpe_agg_pk = self.cfg.tpe_agg_pk;
+            let contract = contract.clone();
+
+            move || {
+                sks.into_iter()
+                    .find(|sk| recover_contract_keys(*sk, &tpe_agg_pk, &contract).is_some())
+            }
+        })
+        .await;
+
+        let Some(sk) = sk else {
+            return false;
+        };
+
+        // Without a verdict the contract must not be passed over, there may be no
+        // primary module until a recovery is complete
+        let is_worth_claiming = util::retry(
+            "quote-incoming-contract-claim",
+            api_networking_backoff(),
+            || self.is_worth_claiming(contract.commitment.amount),
+        )
+        .await
+        .expect("Retries until it succeeds");
+
+        if !is_worth_claiming {
+            warn!(
+                target: LOG_CLIENT_MODULE_LNV2,
+                amount = %contract.commitment.amount,
+                "Ignoring incoming contract, its amount does not cover the claim fee"
+            );
+
+            return false;
+        }
+
+        // Only the client that created an invoice knows it, so its payment is
+        // recorded like one to our lnurl
+        self.receive_incoming_contract(
+            sk,
+            contract.clone(),
+            LightningOperationMeta::LnurlReceive(LnurlReceiveOperationMeta {
+                contract: contract.clone(),
+                custom_meta,
+            }),
+        )
+        .await
+        .is_some()
+    }
+
+    /// Tells the receive of a funded contract about it, and waits until the
+    /// receive has recorded that. Only then may the stream cursor pass the
+    /// contract: nothing else remembers it across a restart.
+    async fn wake_receive(&self, operation_id: OperationId, contract_id: ContractId) {
+        self.funded_contract.send_replace(Some(contract_id));
+
+        // The notifications end if we fall too far behind them, subscribing
+        // again reads the current states from the database.
+        'recorded: loop {
+            let mut states = self.notifier.subscribe(operation_id).await;
+
+            while let Some(state) = states.next().await {
+                if let LightningClientStateMachines::Receive(receive) = state
+                    && receive.state != ReceiveSMState::Pending
+                {
+                    break 'recorded;
+                }
+            }
+        }
     }
 }
 
