@@ -75,8 +75,8 @@ use fedimint_core::base32::{FEDIMINT_PREFIX, encode_prefixed};
 use fedimint_core::config::{FederationId, FederationIdPrefix};
 use fedimint_core::core::{Decoder, IntoDynInstance, ModuleInstanceId, ModuleKind, OperationId};
 use fedimint_core::db::{
-    AutocommitError, Database, DatabaseTransaction, DatabaseVersion,
-    IDatabaseTransactionOpsCoreTyped,
+    AutocommitError, Database, DatabaseKeyPrefix as _, DatabaseTransaction, DatabaseVersion,
+    IDatabaseTransactionOpsCore as _, IDatabaseTransactionOpsCoreTyped,
 };
 use fedimint_core::encoding::{Decodable, DecodeError, Encodable};
 use fedimint_core::invite_code::InviteCode;
@@ -1735,12 +1735,20 @@ impl MintClientModule {
         &self,
         dbtx: &mut DatabaseTransaction<'_>,
     ) -> TieredCounts {
-        dbtx.find_by_prefix(&NoteKeyPrefix)
+        // Decoding the notes takes far longer than reading them, and the amount
+        // is all that is needed. It comes first in `NoteKey`.
+        dbtx.raw_find_by_prefix(&NoteKeyPrefix.to_bytes())
             .await
+            .expect("Unrecoverable error occurred while listing entries from the database")
             .fold(
                 TieredCounts::default(),
                 |mut acc, (key, _note)| async move {
-                    acc.inc(key.amount, 1);
+                    let amount = Amount::consensus_decode_partial(
+                        &mut &key[1..],
+                        &ModuleRegistry::default(),
+                    )
+                    .expect("a note's key begins with its amount");
+                    acc.inc(amount, 1);
                     acc
                 },
             )

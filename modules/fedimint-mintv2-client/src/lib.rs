@@ -53,8 +53,12 @@ use fedimint_core::base32::{self, FEDIMINT_PREFIX};
 use fedimint_core::bls_host::{Search, search};
 use fedimint_core::config::FederationId;
 use fedimint_core::core::{IntoDynInstance, ModuleInstanceId, ModuleKind, OperationId};
-use fedimint_core::db::{DatabaseTransaction, DatabaseVersion, IDatabaseTransactionOpsCoreTyped};
+use fedimint_core::db::{
+    DatabaseKeyPrefix as _, DatabaseTransaction, DatabaseVersion, IDatabaseTransactionOpsCore as _,
+    IDatabaseTransactionOpsCoreTyped,
+};
 use fedimint_core::encoding::{Decodable, Encodable};
+use fedimint_core::module::registry::ModuleRegistry;
 use fedimint_core::module::{
     AmountUnit, Amounts, ApiVersion, CommonModuleInit, ModuleCommon, ModuleInit, MultiApiVersion,
 };
@@ -1058,10 +1062,19 @@ impl MintClientModule {
         &self,
         dbtx: &mut DatabaseTransaction<'_>,
     ) -> BTreeMap<Denomination, u64> {
-        dbtx.find_by_prefix(&SpendableNotePrefix)
+        // Decoding the notes takes far longer than reading them, and the
+        // denomination is all that is needed. It comes first in
+        // `SpendableNoteKey`.
+        dbtx.raw_find_by_prefix(&SpendableNotePrefix.to_bytes())
             .await
-            .fold(BTreeMap::new(), |mut acc, entry| async move {
-                acc.entry(entry.0.0.denomination)
+            .expect("Unrecoverable error occurred while listing entries from the database")
+            .fold(BTreeMap::new(), |mut acc, (key, _)| async move {
+                let denomination = Denomination::consensus_decode_partial(
+                    &mut &key[1..],
+                    &ModuleRegistry::default(),
+                )
+                .expect("a note's key begins with its denomination");
+                acc.entry(denomination)
                     .and_modify(|count| *count += 1)
                     .or_insert(1);
 
