@@ -22,6 +22,10 @@ impl IConnection for TestConnection {
     fn is_connected(&self) -> bool {
         *self.connected.borrow()
     }
+
+    fn close(&self) {
+        self.connected.send_replace(false);
+    }
 }
 
 #[apply(async_trait_maybe_send!)]
@@ -136,6 +140,138 @@ async fn shared_pool_single_flights_and_reconnects_by_full_url() {
     for conn in connections.lock().unwrap().iter() {
         conn.connected.send_replace(false);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn reset_closes_connections_and_dials_fresh_ones() {
+    let registry = ConnectorRegistry::build_from_server_defaults().bind().await;
+    let guardians = registry.guardian_connection_pool(None);
+    let other = super::ConnectionPool::<dyn IGuardianConnection>::new(registry.clone());
+    let create = |_: SafeUrl, _: Option<String>, _: ConnectorRegistry| async {
+        Ok(Arc::new(TestConnection {
+            connected: watch::channel(true).0,
+        }) as Arc<dyn IGuardianConnection>)
+    };
+    let used: SafeUrl = "ws://used.example/".parse().unwrap();
+    let idle: SafeUrl = "ws://idle.example/".parse().unwrap();
+    let old_used = guardians
+        .get_or_create_connection(&used, None, create)
+        .await
+        .unwrap();
+    let old_idle = other
+        .get_or_create_connection(&idle, None, create)
+        .await
+        .unwrap();
+
+    registry.reset_connections();
+
+    // The very next request gets a new connection, without the pause that
+    // follows a lost one.
+    let started = fedimint_core::runtime::Instant::now();
+    let fresh = guardians
+        .get_or_create_connection(&used, None, create)
+        .await
+        .unwrap();
+    assert_eq!(started.elapsed(), std::time::Duration::ZERO);
+    assert!(!Arc::ptr_eq(&old_used, &fresh));
+    assert!(!old_used.is_connected());
+
+    // A connection nobody asks for is closed too, in every pool.
+    let mut active = other.get_active_connection_receiver();
+    fedimint_core::runtime::timeout(
+        std::time::Duration::from_secs(1),
+        active.wait_for(|urls| urls.is_empty()),
+    )
+    .await
+    .expect("idle connection is dropped")
+    .expect("the pool is still alive");
+    assert!(!old_idle.is_connected());
+
+    // The fresh connection outlives the watcher of the old one.
+    fedimint_core::runtime::sleep(std::time::Duration::from_secs(1)).await;
+    let same = guardians
+        .get_or_create_connection(&used, None, create)
+        .await
+        .unwrap();
+    assert!(Arc::ptr_eq(&fresh, &same));
+    assert!(fresh.is_connected());
+}
+
+/// An attempt to connect that is under way during a reset goes over a replaced
+/// connector. Nobody may wait for it any more, neither those who already did
+/// nor a later request.
+#[tokio::test(start_paused = true)]
+async fn reset_starts_attempts_under_way_over() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    let registry = ConnectorRegistry::build_from_server_defaults().bind().await;
+    let pool = registry.guardian_connection_pool(None);
+    let url: SafeUrl = "ws://guardian.example/".parse().unwrap();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let create = {
+        let attempts = attempts.clone();
+        move |_: SafeUrl, _: Option<String>, _: ConnectorRegistry| {
+            let attempts = attempts.clone();
+            async move {
+                if attempts.fetch_add(1, Ordering::Relaxed) == 0 {
+                    std::future::pending::<()>().await;
+                }
+                Ok(Arc::new(TestConnection {
+                    connected: watch::channel(true).0,
+                }) as Arc<dyn IGuardianConnection>)
+            }
+        }
+    };
+    let (leader, follower, later) = fedimint_core::runtime::timeout(
+        Duration::from_secs(1),
+        futures::future::join3(
+            pool.get_or_create_connection(&url, None, create.clone()),
+            pool.get_or_create_connection(&url, None, create.clone()),
+            async {
+                fedimint_core::runtime::sleep(Duration::from_millis(500)).await;
+                registry.reset_connections();
+                pool.get_or_create_connection(&url, None, create.clone())
+                    .await
+            },
+        ),
+    )
+    .await
+    .expect("nobody waits for the attempt from before the reset");
+    let leader = leader.unwrap();
+    assert!(Arc::ptr_eq(&leader, &follower.unwrap()));
+    assert!(Arc::ptr_eq(&leader, &later.unwrap()));
+    assert!(leader.is_connected());
+    assert_eq!(attempts.load(Ordering::Relaxed), 2);
+    assert!(
+        pool.get_active_connection_receiver()
+            .borrow()
+            .contains(&url)
+    );
+}
+
+/// A reset hands out a new connection to a gateway but leaves the old one open
+/// for the requests in flight on it, like any connection without an explicit
+/// close.
+#[tokio::test]
+async fn reset_leaves_requests_to_gateways_in_flight() {
+    let registry = ConnectorRegistry::build_from_client_defaults().bind().await;
+    let pool = super::ConnectionPool::new(registry.clone());
+    let url: SafeUrl = "https://gateway.example/".parse().unwrap();
+    let create = |url, _, registry: ConnectorRegistry| async move {
+        Ok(registry.connect_gateway(&url).await.unwrap())
+    };
+    let in_flight = pool
+        .get_or_create_connection(&url, None, create)
+        .await
+        .unwrap();
+    registry.reset_connections();
+    let fresh = pool
+        .get_or_create_connection(&url, None, create)
+        .await
+        .unwrap();
+    assert!(!Arc::ptr_eq(&in_flight, &fresh));
+    assert!(in_flight.is_connected());
 }
 
 // A parked mint recovery request must not block requests to other guardians.

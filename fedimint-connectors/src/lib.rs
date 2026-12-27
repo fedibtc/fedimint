@@ -243,6 +243,46 @@ type ConnectorInitFn = Arc<
         + Sync,
 >;
 
+/// A [`Connector`] that is initialized on first use
+struct LazyConnector {
+    init: ConnectorInitFn,
+    /// Replaced by [`Self::reset`]
+    cell: Mutex<Arc<OnceCell<DynConnector>>>,
+}
+
+impl LazyConnector {
+    fn new(init: ConnectorInitFn) -> Self {
+        Self {
+            init,
+            cell: Mutex::default(),
+        }
+    }
+
+    fn cell(&self) -> Arc<OnceCell<DynConnector>> {
+        self.cell.lock().expect("Locking failed").clone()
+    }
+
+    fn get(&self) -> Option<DynConnector> {
+        self.cell().get().cloned()
+    }
+
+    async fn get_or_init(&self) -> Result<DynConnector, ConnectorError> {
+        self.cell().get_or_try_init(|| (self.init)()).await.cloned()
+    }
+
+    /// Have the next use initialize a new connector, if this one can't be
+    /// relied on after a suspension. Returns the replaced one.
+    fn reset(&self) -> Option<DynConnector> {
+        let mut cell = self.cell.lock().expect("Locking failed");
+        let old = cell
+            .get()
+            .filter(|connector| connector.is_stale_after_suspension())
+            .cloned()?;
+        *cell = Arc::default();
+        Some(old)
+    }
+}
+
 /// Builder for [`ConnectorRegistry`]
 ///
 /// See [`ConnectorRegistry::build_from_client_env`] and similar
@@ -281,8 +321,7 @@ impl ConnectorRegistryBuilder {
         let iroh_next = self.iroh_next && self.iroh_enable;
 
         // Create initialization functions for each connector type
-        let mut connectors_lazy: BTreeMap<String, (ConnectorInitFn, OnceCell<DynConnector>)> =
-            BTreeMap::new();
+        let mut connectors_lazy = BTreeMap::new();
 
         // Eagerly created so consumers can subscribe before the Iroh
         // connector is lazily initialized. Only Iroh bumps it today
@@ -291,34 +330,29 @@ impl ConnectorRegistryBuilder {
 
         // WS connector init function
         let builder_ws = self.clone();
-        let ws_connector_init = Arc::new(move || {
+        let ws_connector_init: ConnectorInitFn = Arc::new(move || {
             let builder = builder_ws.clone();
             Box::pin(async move { builder.build_ws_connector().await })
                 as Pin<Box<dyn Future<Output = Result<DynConnector, ConnectorError>> + Send>>
         });
-        connectors_lazy.insert("ws".into(), (ws_connector_init.clone(), OnceCell::new()));
-        connectors_lazy.insert("wss".into(), (ws_connector_init.clone(), OnceCell::new()));
+        connectors_lazy.insert("ws".into(), LazyConnector::new(ws_connector_init.clone()));
+        connectors_lazy.insert("wss".into(), LazyConnector::new(ws_connector_init.clone()));
 
         // Iroh connector init function
         let builder_iroh = self.clone();
         let path_change_iroh = path_change.clone();
         connectors_lazy.insert(
             "iroh".into(),
-            (
-                Arc::new(move || {
-                    let builder = builder_iroh.clone();
-                    let path_change = path_change_iroh.clone();
-                    Box::pin(async move { builder.build_iroh_connector(path_change).await })
-                        as Pin<
-                            Box<dyn Future<Output = Result<DynConnector, ConnectorError>> + Send>,
-                        >
-                }),
-                OnceCell::new(),
-            ),
+            LazyConnector::new(Arc::new(move || {
+                let builder = builder_iroh.clone();
+                let path_change = path_change_iroh.clone();
+                Box::pin(async move { builder.build_iroh_connector(path_change).await })
+                    as Pin<Box<dyn Future<Output = Result<DynConnector, ConnectorError>> + Send>>
+            })),
         );
 
         let builder_http = self.clone();
-        let http_connector_init = Arc::new(move || {
+        let http_connector_init: ConnectorInitFn = Arc::new(move || {
             let builder = builder_http.clone();
             Box::pin(async move { builder.build_http_connector() })
                 as Pin<Box<dyn Future<Output = Result<DynConnector, ConnectorError>> + Send>>
@@ -326,11 +360,11 @@ impl ConnectorRegistryBuilder {
 
         connectors_lazy.insert(
             "http".into(),
-            (http_connector_init.clone(), OnceCell::new()),
+            LazyConnector::new(http_connector_init.clone()),
         );
         connectors_lazy.insert(
             "https".into(),
-            (http_connector_init.clone(), OnceCell::new()),
+            LazyConnector::new(http_connector_init.clone()),
         );
 
         ConnectorRegistry {
@@ -340,6 +374,7 @@ impl ConnectorRegistryBuilder {
                 connection_overrides: self.connection_overrides,
                 initialized: SetOnce::new(),
                 path_change,
+                connection_epoch: watch::channel(0).0,
                 iroh_next,
             }
             .into(),
@@ -480,7 +515,7 @@ struct ConnectorRegistryInner {
     #[allow(clippy::type_complexity)]
     guardian_pools: Mutex<HashMap<Option<String>, Weak<ConnectionPool<dyn IGuardianConnection>>>>,
     /// Lazily initialized [`Connector`]s per protocol supported
-    connectors_lazy: BTreeMap<String, (ConnectorInitFn, OnceCell<DynConnector>)>,
+    connectors_lazy: BTreeMap<String, LazyConnector>,
     /// Connection URL overrides for testing/custom routing
     connection_overrides: BTreeMap<SafeUrl, SafeUrl>,
     /// Set on first connection attempt
@@ -491,6 +526,9 @@ struct ConnectorRegistryInner {
     /// Ticks whenever a connector observes a transport-level path change
     /// (e.g. iroh relay → direct). Only Iroh bumps this today.
     path_change: Arc<watch::Sender<u64>>,
+    /// Counts the calls to [`ConnectorRegistry::reset_connections`]. Pools
+    /// don't reuse a connection from before the last one.
+    connection_epoch: watch::Sender<u64>,
     /// Whether compatible iroh-next endpoints advertised in guardian metadata
     /// are used.
     iroh_next: bool,
@@ -629,6 +667,39 @@ impl ConnectorRegistry {
         self.inner.initialized.wait().await;
     }
 
+    /// Take every connection made so far out of the pools, so that new
+    /// requests dial fresh ones, and replace the connectors whose own network
+    /// state may be dead as well.
+    ///
+    /// For an application that was suspended: its connections, also the one to
+    /// a relay, may have died without it noticing, and a request over them
+    /// fails or waits for a timeout.
+    ///
+    /// Requests to guardians in flight fail; those that retry go on over a new
+    /// connection. Requests to gateways in flight are left to finish: one can
+    /// be waiting for the result of a payment, which the client asks for only
+    /// during a limited time.
+    pub fn reset_connections(&self) {
+        // The connectors first: once the pools let go of a connection, the next
+        // request must not dial over an old connector.
+        let replaced: Vec<_> = self
+            .inner
+            .connectors_lazy
+            .values()
+            .filter_map(LazyConnector::reset)
+            .collect();
+        self.inner
+            .connection_epoch
+            .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+        // Only now, so that an attempt to connect that this ends starts over
+        for connector in replaced {
+            // Can wait for peers that don't answer
+            fedimint_core::runtime::spawn("close replaced connector", async move {
+                connector.close().await;
+            });
+        }
+    }
+
     /// The connectivity override for a guardian `url`, if one is configured.
     ///
     /// Overrides are keyed by the URL without the internal Iroh fallback
@@ -684,16 +755,12 @@ impl ConnectorRegistry {
             ));
         };
 
-        // Clone the init function to use in the async block
-        let init_fn = connector_lazy.0.clone();
-
         let timer = CONNECTION_DURATION_SECONDS
             .with_label_values(&[&scheme])
             .start_timer_ext();
 
         let result = connector_lazy
-            .1
-            .get_or_try_init(|| async move { init_fn().await })
+            .get_or_init()
             .await
             .map_err(|e| {
                 // `Transport` is printed, not walked, by its consumers, so the whole chain
@@ -764,16 +831,12 @@ impl ConnectorRegistry {
             return Err(ConnectorError::UnsupportedScheme { scheme });
         };
 
-        // Clone the init function to use in the async block
-        let init_fn = connector_lazy.0.clone();
-
         let timer = CONNECTION_DURATION_SECONDS
             .with_label_values(&[&scheme])
             .start_timer_ext();
 
         let result = connector_lazy
-            .1
-            .get_or_try_init(|| async move { init_fn().await })
+            .get_or_init()
             .await?
             .connect_gateway(url)
             .await;
@@ -797,11 +860,11 @@ impl ConnectorRegistry {
         let replacement = self.guardian_override(url);
         let url = replacement.as_ref().unwrap_or(url);
 
-        let Some((_, connector_cell)) = self.inner.connectors_lazy.get(url.scheme()) else {
+        let Some(connector_lazy) = self.inner.connectors_lazy.get(url.scheme()) else {
             return Connectivity::Unknown;
         };
 
-        match connector_cell.get() {
+        match connector_lazy.get() {
             Some(connector) => connector.connectivity(url),
             None => Connectivity::Unknown,
         }
@@ -817,13 +880,12 @@ impl ConnectorRegistry {
         let replacement = self.guardian_override(url);
         let url = replacement.as_ref().unwrap_or(url);
 
-        let Some((init_fn, connector_cell)) = self.inner.connectors_lazy.get(url.scheme()) else {
+        let Some(connector_lazy) = self.inner.connectors_lazy.get(url.scheme()) else {
             return Ok(None);
         };
 
-        let init_fn = init_fn.clone();
-        connector_cell
-            .get_or_try_init(|| async move { init_fn().await })
+        connector_lazy
+            .get_or_init()
             .await
             .map_err(|e| {
                 // `Transport` is printed, not walked, by its consumers, so the whole chain
@@ -862,6 +924,16 @@ pub trait Connector: Send + Sync + 'static + Debug {
 
     /// Report how a connection to `url` is currently reaching its peer.
     fn connectivity(&self, url: &SafeUrl) -> Connectivity;
+
+    /// Whether the connector keeps network state that can die unnoticed while
+    /// the application is suspended.
+    fn is_stale_after_suspension(&self) -> bool {
+        false
+    }
+
+    /// Close the connector and every connection it made, once the requests to
+    /// gateways in flight are finished.
+    async fn close(&self) {}
 
     /// Return iroh-specific peer details if this connector supports them.
     async fn iroh_peer_info(
@@ -919,6 +991,12 @@ pub trait IConnection: Debug + Send + Sync + 'static {
     fn is_connected(&self) -> bool;
 
     async fn await_disconnection(&self);
+
+    /// Close the connection, failing the requests in flight on it.
+    ///
+    /// Connections that keep this default close once the last handle is
+    /// dropped, after the requests in flight.
+    fn close(&self) {}
 }
 
 /// A connection from api client to a federation guardian (type erased)
@@ -975,6 +1053,8 @@ struct PoolState<T: IConnection + ?Sized> {
     lifetime: watch::Sender<()>,
     /// One shared entry per URL, including attempts still in progress.
     connections: Mutex<HashMap<SafeUrl, Arc<ConnectionState<T>>>>,
+    /// See [`ConnectorRegistryInner::connection_epoch`]
+    connection_epoch: watch::Receiver<u64>,
 }
 
 impl<T: IConnection + ?Sized> Clone for ConnectionPool<T> {
@@ -989,9 +1069,25 @@ impl<T: IConnection + ?Sized> Clone for ConnectionPool<T> {
 impl<T: IConnection + ?Sized> PoolState<T> {
     fn get_or_init_pool_entry(&self, url: &SafeUrl) -> Arc<ConnectionState<T>> {
         let mut pool_locked = self.connections.lock().expect("locking error");
+        let epoch = *self.connection_epoch.borrow();
         pool_locked
             .entry(url.to_owned())
             .and_modify(|entry_arc| {
+                if entry_arc.connection_epoch != epoch {
+                    trace!(
+                        target: LOG_CLIENT_NET_API,
+                        %url,
+                        "Entry is from before a reset, removing from pool"
+                    );
+                    if let Some(existing_conn) = entry_arc.connection.get() {
+                        existing_conn.close();
+                    }
+                    self.active_connections.send_modify(|v| {
+                        v.remove(url);
+                    });
+                    *entry_arc = Arc::new(ConnectionState::new_initial(epoch));
+                }
+
                 // Check if existing connection is disconnected and reset the whole entry.
                 //
                 // This resets the state (like connectivity backoff), which is what we want.
@@ -1008,22 +1104,38 @@ impl<T: IConnection + ?Sized> PoolState<T> {
                     self.active_connections.send_modify(|v| {
                         v.remove(url);
                     });
-                    *entry_arc = Arc::new(ConnectionState::new_reconnecting());
+                    *entry_arc = Arc::new(ConnectionState::new_reconnecting(epoch));
                 }
             })
-            .or_insert_with(|| Arc::new(ConnectionState::new_initial()))
+            .or_insert_with(|| Arc::new(ConnectionState::new_initial(epoch)))
             .clone()
+    }
+
+    /// Report the connection of `entry` as active, unless a reset has replaced
+    /// the entry meanwhile.
+    fn mark_active(&self, url: &SafeUrl, entry: &Arc<ConnectionState<T>>) {
+        let pool_locked = self.connections.lock().expect("locking error");
+        if pool_locked
+            .get(url)
+            .is_some_and(|current| Arc::ptr_eq(current, entry))
+        {
+            self.active_connections.send_modify(|v| {
+                v.insert(url.clone());
+            });
+        }
     }
 }
 
 impl<T: IConnection + ?Sized> ConnectionPool<T> {
     pub fn new(connectors: ConnectorRegistry) -> Self {
+        let connection_epoch = connectors.inner.connection_epoch.subscribe();
         Self {
             connectors,
             state: Arc::new(PoolState {
                 active_connections: watch::channel(BTreeSet::new()).0,
                 lifetime: watch::channel(()).0,
                 connections: Mutex::new(HashMap::new()),
+                connection_epoch,
             }),
         }
     }
@@ -1038,8 +1150,38 @@ impl<T: IConnection + ?Sized> ConnectionPool<T> {
         F: Fn(SafeUrl, Option<String>, ConnectorRegistry) -> Fut + Clone + Send + Sync + 'static,
         Fut: Future<Output = ServerResult<Arc<T>>> + Send + 'static,
     {
-        let pool_entry_arc = self.state.get_or_init_pool_entry(url);
+        let mut connection_epoch = self.state.connection_epoch.clone();
+        loop {
+            connection_epoch.mark_unchanged();
+            let attempt = self.connect_pool_entry(
+                self.state.get_or_init_pool_entry(url),
+                connection_epoch.clone(),
+                url,
+                api_secret,
+                create_connection.clone(),
+            );
+            tokio::select! {
+                biased;
+                // The attempt goes over a connector that the reset replaced
+                Ok(()) = connection_epoch.changed() => {}
+                res = attempt => return res,
+            }
+        }
+    }
 
+    /// Connect `pool_entry_arc`, or wait for whoever is doing that already.
+    async fn connect_pool_entry<F, Fut>(
+        &self,
+        pool_entry_arc: Arc<ConnectionState<T>>,
+        mut connection_epoch: watch::Receiver<u64>,
+        url: &SafeUrl,
+        api_secret: Option<&str>,
+        create_connection: F,
+    ) -> ServerResult<Arc<T>>
+    where
+        F: Fn(SafeUrl, Option<String>, ConnectorRegistry) -> Fut + Clone + Send + Sync + 'static,
+        Fut: Future<Output = ServerResult<Arc<T>>> + Send + 'static,
+    {
         let leader_tx = loop {
             let mut leader_rx = {
                 let mut chan_locked = pool_entry_arc
@@ -1100,9 +1242,7 @@ impl<T: IConnection + ?Sized> ConnectionPool<T> {
 
                 let conn = res?;
 
-                self.state.active_connections.send_modify(|v| {
-                    v.insert(url.clone());
-                });
+                self.state.mark_active(url, &pool_entry_arc);
 
                 fedimint_core::runtime::spawn("connection disconnect watch", {
                     let conn = conn.clone();
@@ -1111,13 +1251,13 @@ impl<T: IConnection + ?Sized> ConnectionPool<T> {
                     let url = url.clone();
                     async move {
                         tokio::select! {
-                            _ = lifetime.changed() => {}
-                            _ = conn.await_disconnection() => {
-                                // Only a live pool needs the disconnect notification.
-                                if let Some(state) = state.upgrade() {
-                                    state.get_or_init_pool_entry(&url);
-                                }
-                            }
+                            _ = lifetime.changed() => return,
+                            Ok(()) = connection_epoch.changed() => conn.close(),
+                            _ = conn.await_disconnection() => {}
+                        }
+                        // Only a live pool needs the disconnect notification.
+                        if let Some(state) = state.upgrade() {
+                            state.get_or_init_pool_entry(&url);
                         }
                     }
                 });
@@ -1164,6 +1304,9 @@ pub struct ConnectionState<T: ?Sized> {
     /// Connection we are trying to or already established
     pub connection: tokio::sync::OnceCell<Arc<T>>,
 
+    /// The [`ConnectorRegistryInner::connection_epoch`] this entry belongs to
+    connection_epoch: u64,
+
     /// When tasks attempt to connect at the same time,
     /// this is the receiving end of the channel where
     /// the "leader" sends a result.
@@ -1178,8 +1321,9 @@ pub struct ConnectionState<T: ?Sized> {
 
 impl<T: ?Sized> ConnectionState<T> {
     /// Create a new connection state for a first time connection
-    pub fn new_initial() -> Self {
+    pub fn new_initial(connection_epoch: u64) -> Self {
         Self {
+            connection_epoch,
             connection: OnceCell::new(),
             inner: std::sync::Mutex::new(ConnectionStateInner {
                 fresh: true,
@@ -1197,8 +1341,9 @@ impl<T: ?Sized> ConnectionState<T> {
 
     /// Create a new connection state for a connection that already failed, and
     /// is being reset
-    pub fn new_reconnecting() -> Self {
+    pub fn new_reconnecting(connection_epoch: u64) -> Self {
         Self {
+            connection_epoch,
             connection: OnceCell::new(),
             inner: std::sync::Mutex::new(ConnectionStateInner {
                 // set the attempts to 1, indicating that
