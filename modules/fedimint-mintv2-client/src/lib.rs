@@ -94,7 +94,12 @@ const TARGET_PER_DENOMINATION: usize = 3;
 /// input adds to the size of the transaction, which the federation limits, so a
 /// wallet with many surplus notes consolidates them over several transactions.
 const MAX_CONSOLIDATED_NOTES: usize = 20;
-const SLICE_SIZE: u64 = 10000;
+const SLICE_SIZE: u64 = if cfg!(target_os = "wasi") {
+    // Nothing else runs while a slice is worked through on the only thread.
+    1000
+} else {
+    10000
+};
 /// How long a guardian sits out after failing to answer a slice request.
 const PEER_READMISSION: Duration = Duration::from_secs(60);
 /// How long a single peer is given to answer a slice request.
