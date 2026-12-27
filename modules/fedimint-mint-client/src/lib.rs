@@ -688,6 +688,7 @@ impl MintClientInit {
                 args.cfg().tbs_pks.tiers().copied().collect(),
                 args.module_root_secret(),
             )
+            .await
         };
 
         if state.next_index == state.total_items {
@@ -731,7 +732,11 @@ impl MintClientInit {
                 .await
                 .expect("mint recovery stream finished before recovery is complete");
 
-            for item in &items {
+            for (n, item) in items.iter().enumerate() {
+                // As in `RecoveryStateV2::new`.
+                if n % 16 == 15 {
+                    tokio::task::yield_now().await;
+                }
                 match item {
                     RecoveryItem::Output { amount, nonce } => {
                         state.handle_output(*amount, *nonce, &secret);
@@ -3020,8 +3025,12 @@ pub trait NotesSelector<Note = SpendableNoteUndecoded>: Send + Sync {
     async fn select_notes(
         &self,
         // FIXME: async trait doesn't like maybe_add_send
-        #[cfg(not(target_family = "wasm"))] stream: impl futures::Stream<Item = (Amount, Note)> + Send,
-        #[cfg(target_family = "wasm")] stream: impl futures::Stream<Item = (Amount, Note)>,
+        #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))] stream: impl futures::Stream<
+            Item = (Amount, Note),
+        > + Send,
+        #[cfg(all(target_family = "wasm", not(target_os = "wasi")))] stream: impl futures::Stream<
+            Item = (Amount, Note),
+        >,
         requested_amount: Amount,
         fee_consensus: FeeConsensus,
     ) -> Result<TieredMulti<Note>, SelectNotesError>;
@@ -3038,8 +3047,12 @@ pub struct SelectNotesWithAtleastAmount;
 impl<Note: Send> NotesSelector<Note> for SelectNotesWithAtleastAmount {
     async fn select_notes(
         &self,
-        #[cfg(not(target_family = "wasm"))] stream: impl futures::Stream<Item = (Amount, Note)> + Send,
-        #[cfg(target_family = "wasm")] stream: impl futures::Stream<Item = (Amount, Note)>,
+        #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))] stream: impl futures::Stream<
+            Item = (Amount, Note),
+        > + Send,
+        #[cfg(all(target_family = "wasm", not(target_os = "wasi")))] stream: impl futures::Stream<
+            Item = (Amount, Note),
+        >,
         requested_amount: Amount,
         fee_consensus: FeeConsensus,
     ) -> Result<TieredMulti<Note>, SelectNotesError> {
@@ -3056,8 +3069,12 @@ pub struct SelectNotesWithExactAmount;
 impl<Note: Send> NotesSelector<Note> for SelectNotesWithExactAmount {
     async fn select_notes(
         &self,
-        #[cfg(not(target_family = "wasm"))] stream: impl futures::Stream<Item = (Amount, Note)> + Send,
-        #[cfg(target_family = "wasm")] stream: impl futures::Stream<Item = (Amount, Note)>,
+        #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))] stream: impl futures::Stream<
+            Item = (Amount, Note),
+        > + Send,
+        #[cfg(all(target_family = "wasm", not(target_os = "wasi")))] stream: impl futures::Stream<
+            Item = (Amount, Note),
+        >,
         requested_amount: Amount,
         fee_consensus: FeeConsensus,
     ) -> Result<TieredMulti<Note>, SelectNotesError> {

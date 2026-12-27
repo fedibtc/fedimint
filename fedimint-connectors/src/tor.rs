@@ -1,4 +1,7 @@
-#[cfg(all(feature = "tor", not(target_family = "wasm")))]
+#[cfg(all(
+    feature = "tor",
+    not(all(target_family = "wasm", not(target_os = "wasi")))
+))]
 use std::fmt;
 use std::sync::Arc;
 

@@ -27,15 +27,15 @@ redb2 = { package = "redb", version = "2.6" }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 
-[target.'cfg(not(target_family = "wasm"))'.dependencies]
-fedimint-db-locked = { workspace = true }
-
-[target.'cfg(target_family = "wasm")'.dependencies]
+[target.'cfg(all(target_family = "wasm", not(target_os = "wasi")))'.dependencies]
 gloo-utils = "0.2"
 web-sys = { version = "0.3", features = [
     "FileSystemSyncAccessHandle",
     "FileSystemReadWriteOptions",
 ] }
+
+[target.'cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))'.dependencies]
+fedimint-db-locked = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

@@ -40,6 +40,8 @@ use fedimint_client_module::module::recovery::NoModuleBackup;
 use fedimint_client_module::module::{ClientContext, ClientModule, OutPointRange};
 use fedimint_client_module::sm::{Context, DynState, ModuleNotifier, State, StateTransition};
 use fedimint_client_module::sm_enum_variant_translation;
+#[cfg(target_os = "wasi")]
+use fedimint_core::bls_host::{Search, search};
 use fedimint_core::core::{IntoDynInstance, ModuleInstanceId, ModuleKind, OperationId};
 use fedimint_core::db::{
     AutocommitError, Database, DatabaseError, DatabaseTransaction, DatabaseVersion,
@@ -954,12 +956,30 @@ impl WalletClientModule {
     async fn next_valid_index(&self, start_index: u64, handle: &TaskHandle) -> Option<u64> {
         /// Indices to scan per batch before yielding to the executor.
         const SCAN_BATCH: u64 = 256;
+        /// Indices that the embedder scans at a time, if it offers to.
+        #[cfg(target_os = "wasi")]
+        const HOST_BATCH: u64 = 4096;
 
         let pks_hash = self.cfg.bitcoin_pks.consensus_hash();
 
         let mut index = start_index;
 
         while !handle.is_shutting_down() {
+            #[cfg(target_os = "wasi")]
+            {
+                let range = (&self.root_secret, &self.cfg.bitcoin_pks, index, HOST_BATCH);
+                match search(Search::WalletIndex, &range.consensus_encode_to_vec()).await {
+                    Some(Some(found)) => {
+                        index = found.try_into().map_or(index, u64::from_le_bytes);
+                    }
+                    Some(None) => {
+                        index += HOST_BATCH;
+                        continue;
+                    }
+                    None => {}
+                }
+            }
+
             for _ in 0..SCAN_BATCH {
                 if is_potential_receive(&self.derive_address(index).script_pubkey(), &pks_hash) {
                     return Some(index);

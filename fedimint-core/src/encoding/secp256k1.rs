@@ -32,7 +32,7 @@ impl Decodable for secp256k1::PublicKey {
         d: &mut D,
         modules: &ModuleDecoderRegistry,
     ) -> Result<Self, DecodeError> {
-        Self::from_slice(&<[u8; 33]>::consensus_decode_partial(d, modules)?)
+        crate::bls_host::public_key(&<[u8; 33]>::consensus_decode_partial(d, modules)?)
             .map_err(DecodeError::from_err)
     }
 }
@@ -102,7 +102,7 @@ impl Decodable for bitcoin::key::Keypair {
         modules: &ModuleDecoderRegistry,
     ) -> Result<Self, DecodeError> {
         let sec_bytes = <[u8; 32]>::consensus_decode_partial(d, modules)?;
-        Self::from_seckey_slice(bitcoin::secp256k1::global::SECP256K1, &sec_bytes) // FIXME: evaluate security risk of global ctx
+        crate::bls_host::keypair(&sec_bytes) // FIXME: evaluate security risk of global ctx
             .map_err(DecodeError::from_err)
     }
 }

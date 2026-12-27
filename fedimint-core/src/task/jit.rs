@@ -1,6 +1,6 @@
 use std::convert::Infallible;
 use std::fmt;
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
 use std::panic;
 use std::sync::Arc;
 
@@ -121,13 +121,13 @@ where
                         },
                         Err(err) => {
 
-                            #[cfg(not(target_family = "wasm"))]
+                            #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
                             if err.is_panic() {
                                 warn!(target: LOG_TASK, err = %err.fmt_compact(), type_name = %std::any::type_name::<T>(), "Jit value panicked");
                                 // Resume the panic on the main task
                                 panic::resume_unwind(err.into_panic());
                             }
-                            #[cfg(not(target_family = "wasm"))]
+                            #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
                             if err.is_cancelled() {
                                 warn!(target: LOG_TASK, err = %err.fmt_compact(), type_name = %std::any::type_name::<T>(), "Jit value task canceled:");
                             }

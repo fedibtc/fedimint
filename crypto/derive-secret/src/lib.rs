@@ -117,7 +117,8 @@ impl DerivableSecret {
                 .derive::<32>(&tagged_derive(SECP256K1_TAG, ChildId(key_try)));
             // The secret not forming a valid key is highly unlikely, this approach is the
             // same used when generating a random secp key.
-            if let Ok(key) = Keypair::from_seckey_slice(ctx, &secret) {
+            let _ = ctx;
+            if let Ok(key) = fedimint_core::bls_host::keypair(&secret) {
                 return key;
             }
         }

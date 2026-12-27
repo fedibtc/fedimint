@@ -98,3 +98,9 @@ where
         self.inner.checkpoint(backup_path)
     }
 }
+
+impl<DB> Locked<DB> {
+    pub fn inner_db(&self) -> &DB {
+        &self.inner
+    }
+}

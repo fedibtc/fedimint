@@ -140,7 +140,7 @@ use tracing::{debug, trace, warn};
 
 use super::{DynGuaridianConnection, IGuardianConnection, ServerError, ServerResult};
 use crate::error::ConnectorError;
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
 use crate::iroh_metrics::{IrohEndpointMetrics, IrohEndpointRole};
 use crate::{Connectivity, DynGatewayConnection, IConnection, IGatewayConnection, IrohPeerInfo};
 
@@ -233,7 +233,7 @@ impl IrohConnector {
                 // As a client, we don't need to register on any relays
                 let mut builder = builder.relay_mode(iroh::RelayMode::Disabled);
 
-                #[cfg(not(target_family = "wasm"))]
+                #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
                 if iroh_enable_dht {
                     builder = builder.discovery_dht();
                 }
@@ -251,7 +251,7 @@ impl IrohConnector {
                     }
 
                     if is_env_var_set_opt(FM_IROH_N0_DISCOVERY_ENABLE_ENV).unwrap_or(true) {
-                        #[cfg(not(target_family = "wasm"))]
+                        #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
                         {
                             builder = builder.add_discovery(move |_| {
                                 Some(iroh::discovery::dns::DnsDiscovery::n0_dns())
@@ -270,7 +270,7 @@ impl IrohConnector {
                     .bind()
                     .await
                     .map_err(|err| ConnectorError::Transport(err.into()))?;
-                #[cfg(not(target_family = "wasm"))]
+                #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
                 IrohEndpointMetrics::process_wide().add_v0(IrohEndpointRole::ClientV0, &endpoint);
                 debug!(
                     target: LOG_NET_IROH,
@@ -283,10 +283,10 @@ impl IrohConnector {
         });
         let endpoint_next = Box::pin(async {
             // Browsers cannot build aws-lc-rs, so wasm keeps iroh's ring provider.
-            #[cfg(not(target_family = "wasm"))]
+            #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
             let mut builder = iroh_next::Endpoint::builder(iroh_next::endpoint::presets::Empty)
                 .crypto_provider(Arc::new(fedimint_core::rustls::crypto_provider()));
-            #[cfg(target_family = "wasm")]
+            #[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
             let mut builder = iroh_next::Endpoint::builder(iroh_next::endpoint::presets::Minimal);
 
             if let Some(iroh_dns) = iroh_dns.map(SafeUrl::to_unsafe) {
@@ -301,11 +301,11 @@ impl IrohConnector {
             let mut builder = builder.relay_mode(default_iroh_v1_relay_mode());
 
             // Browsers have no IP transports to clear: wasm is always relay-only.
-            #[cfg(not(target_family = "wasm"))]
+            #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
             if !iroh_p2p {
                 builder = builder.clear_ip_transports();
             }
-            #[cfg(target_family = "wasm")]
+            #[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
             let _ = iroh_p2p;
 
             // iOS prompts for Local Network access when the port mapper probes
@@ -316,7 +316,7 @@ impl IrohConnector {
                     builder.portmapper_config(iroh_next::endpoint::PortmapperConfig::Disabled);
             }
 
-            #[cfg(not(target_family = "wasm"))]
+            #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
             if iroh_enable_dht {
                 builder = builder
                     .address_lookup(iroh_mainline_address_lookup::DhtAddressLookup::builder());
@@ -329,14 +329,14 @@ impl IrohConnector {
                 builder =
                     builder.address_lookup(iroh_next::address_lookup::PkarrResolver::n0_dns());
                 // Resolve using DNS queries outside browsers.
-                #[cfg(not(target_family = "wasm"))]
+                #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
                 {
                     builder = builder
                         .address_lookup(iroh_next::address_lookup::DnsAddressLookup::n0_dns());
                 }
             }
 
-            #[cfg(not(target_family = "wasm"))]
+            #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
             {
                 builder = builder.dns_resolver(
                     IrohEndpointMetrics::process_wide().dns_resolver(IrohEndpointRole::Client),
@@ -348,7 +348,7 @@ impl IrohConnector {
                 .bind()
                 .await
                 .map_err(|err| ConnectorError::Transport(err.into()))?;
-            #[cfg(not(target_family = "wasm"))]
+            #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
             IrohEndpointMetrics::process_wide().add_v1(IrohEndpointRole::Client, &endpoint);
             debug!(
                 target: LOG_NET_IROH,
@@ -499,7 +499,7 @@ impl crate::Connector for IrohConnector {
                 .await
                 .map_err(ConnectorError::Transport)?;
 
-            #[cfg(not(target_family = "wasm"))]
+            #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
             Self::spawn_connection_monitoring_stable(
                 &self.stable,
                 node_id,
@@ -682,7 +682,7 @@ impl IrohConnector {
         }
     }
 
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
     fn spawn_connection_monitoring_stable(
         endpoint: &Endpoint,
         node_id: NodeId,
@@ -702,7 +702,7 @@ impl IrohConnector {
         }
     }
 
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
     fn spawn_connection_monitoring_next(
         conn: &iroh_next::endpoint::Connection,
         node_id: iroh_next::EndpointId,
@@ -734,7 +734,7 @@ impl IrohConnector {
                 let conn = connect_stable(&self.stable, node_addr.clone(), FEDIMINT_API_ALPN)
                     .await;
 
-                #[cfg(not(target_family = "wasm"))]
+                #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
                 if conn.is_ok() {
                     Self::spawn_connection_monitoring_stable(
                         &self.stable,
@@ -769,7 +769,7 @@ impl IrohConnector {
                 let conn = connect_next(&endpoint_next, node_addr.clone(), FEDIMINT_API_ALPN)
                     .await;
 
-                #[cfg(not(target_family = "wasm"))]
+                #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
                 if let Ok(conn) = &conn {
                     Self::spawn_connection_monitoring_next(
                         conn,

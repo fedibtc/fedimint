@@ -35,7 +35,7 @@ impl Decodable for G1Affine {
     ) -> Result<Self, DecodeError> {
         let byte_array = <[u8; 48]>::consensus_decode_partial(d, modules)?;
 
-        Option::from(Self::from_compressed(&byte_array))
+        crate::bls_host::g1_decode(&byte_array)
             .ok_or_else(|| DecodeError::from_str("Error decoding G1Affine"))
     }
 }
@@ -53,7 +53,7 @@ impl Decodable for G2Affine {
     ) -> Result<Self, DecodeError> {
         let byte_array = <[u8; 96]>::consensus_decode_partial(d, modules)?;
 
-        Option::from(Self::from_compressed(&byte_array))
+        crate::bls_host::g2_decode(&byte_array)
             .ok_or_else(|| DecodeError::from_str("Error decoding G2Affine"))
     }
 }

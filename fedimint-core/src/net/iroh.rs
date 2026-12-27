@@ -171,7 +171,7 @@ pub async fn build_iroh_endpoint(
 
     // See <https://github.com/fedimint/fedimint/issues/7811>
     if is_env_var_set(FM_IROH_DHT_ENABLE_ENV) {
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
         {
             debug!(
                 target: LOG_NET_IROH,
@@ -241,7 +241,7 @@ fn add_n0_discovery(builder: Builder) -> Builder {
     builder
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
 fn add_n0_pkarr_resolver(builder: Builder) -> Builder {
     // Native discovery_n0 only uses DNS TXT; add HTTPS pkarr fallback.
     if is_env_var_set_opt(FM_IROH_PKARR_RESOLVER_ENABLE_ENV).unwrap_or(true) {
@@ -255,7 +255,7 @@ fn add_n0_pkarr_resolver(builder: Builder) -> Builder {
     builder
 }
 
-#[cfg(target_family = "wasm")]
+#[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
 fn add_n0_pkarr_resolver(builder: Builder) -> Builder {
     builder
 }

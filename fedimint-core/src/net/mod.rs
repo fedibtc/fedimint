@@ -3,7 +3,7 @@ pub mod auth;
 pub mod guardian_metadata;
 pub mod iroh;
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
 pub mod fake;
 
 pub const STANDARD_FEDIMINT_P2P_PORT: u16 = 8173;

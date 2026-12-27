@@ -104,7 +104,7 @@ impl TaskGroupInner {
                     .unwrap_or(Duration::from_millis(10))
             });
 
-            #[cfg(not(target_family = "wasm"))]
+            #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
             let join_future: Pin<Box<dyn Future<Output = _> + Send>> =
                 if let Some(timeout) = timeout {
                     Box::pin(crate::runtime::timeout(timeout, join))
@@ -112,7 +112,7 @@ impl TaskGroupInner {
                     Box::pin(async { Ok(join.await) })
                 };
 
-            #[cfg(target_family = "wasm")]
+            #[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
             let join_future: Pin<Box<dyn Future<Output = _>>> = if let Some(timeout) = timeout {
                 Box::pin(crate::runtime::timeout(timeout, join))
             } else {

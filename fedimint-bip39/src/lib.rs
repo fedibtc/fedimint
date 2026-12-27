@@ -22,6 +22,11 @@ impl<const WORD_COUNT: usize> RootSecretStrategy for Bip39RootSecretStrategy<WOR
         const FEDIMINT_CLIENT_NONCE: &[u8] = b"Fedimint Client Salt";
         const EMPTY_PASSPHRASE: &str = "";
 
+        #[cfg(target_os = "wasi")]
+        if let Some(seed) = fedimint_core::bls_host::bip39_seed(&secret.to_string()) {
+            return DerivableSecret::new_root(&seed, FEDIMINT_CLIENT_NONCE);
+        }
+
         DerivableSecret::new_root(
             secret.to_seed_normalized(EMPTY_PASSPHRASE).as_ref(),
             FEDIMINT_CLIENT_NONCE,

@@ -3,7 +3,7 @@ use std::io::Write as _;
 
 use bitcoin::hashes::{Hash, sha256};
 use fedimint_core::core::DynModuleConsensusItem as ModuleConsensusItem;
-use secp256k1::{Message, PublicKey, SECP256K1};
+use secp256k1::{Message, PublicKey};
 
 use crate::encoding::{Decodable, Encodable};
 use crate::transaction::Transaction;
@@ -114,8 +114,7 @@ impl SignedSessionOutcome {
                 return false;
             };
 
-            SECP256K1
-                .verify_schnorr(signature, &message, &pub_key.x_only_public_key().0)
+            crate::bls_host::verify_schnorr(signature, &message, &pub_key.x_only_public_key().0)
                 .is_ok()
         })
     }

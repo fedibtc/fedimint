@@ -110,9 +110,7 @@ impl Transaction {
         let msg = secp256k1::Message::from_digest_slice(&txid[..]).expect("txid has right length");
 
         for (pk, signature) in pub_keys.iter().zip(signatures) {
-            if secp256k1::global::SECP256K1
-                .verify_schnorr(signature, &msg, &pk.x_only_public_key().0)
-                .is_err()
+            if crate::bls_host::verify_schnorr(signature, &msg, &pk.x_only_public_key().0).is_err()
             {
                 return Err(TransactionError::InvalidSignature {
                     tx: self.consensus_encode_to_hex(),

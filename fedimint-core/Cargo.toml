@@ -51,6 +51,7 @@ macro_rules_attribute = { workspace = true }
 miniscript = { workspace = true, features = ["serde"] }
 n0-future = { workspace = true }
 rand = { workspace = true }
+rand_chacha = { workspace = true }
 scopeguard = { workspace = true }
 secp256k1 = { workspace = true, features = ["global-context", "rand-std"] }
 semver = { workspace = true }
@@ -67,19 +68,7 @@ tracing = { workspace = true }
 url = { workspace = true, features = ["serde"] }
 z32 = { workspace = true }
 
-[target.'cfg(not(target_family = "wasm"))'.dependencies]
-aws-lc-sys = { version = "0.41", features = ["bindgen"] }
-iroh = { workspace = true, default-features = false, features = [
-    "discovery-pkarr-dht",
-] }
-# Rustls 0.23.46 still permits WebPKI versions without the compromised-SPKI
-# distrust fix (rustls/webpki#546). Keep this published, native-only floor until
-# our TLS dependencies require the fixed verifier themselves.
-rustls-webpki = { workspace = true }
-tokio = { workspace = true, features = ["full", "tracing"] }
-tokio-rustls = { workspace = true }
-
-[target.'cfg(target_family = "wasm")'.dependencies]
+[target.'cfg(all(target_family = "wasm", not(target_os = "wasi")))'.dependencies]
 async-lock = { workspace = true }
 futures-util = { workspace = true }
 # getrandom is transitive dependency of rand
@@ -92,6 +81,20 @@ js-sys = { workspace = true }
 secp256k1 = { workspace = true, features = ["lowmemory"] }
 tokio = { workspace = true, features = ["io-util"] }
 wasm-bindgen-futures = { workspace = true }
+
+[target.'cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))'.dependencies]
+iroh = { workspace = true, default-features = false, features = [
+    "discovery-pkarr-dht",
+] }
+# Rustls 0.23.46 still permits WebPKI versions without the compromised-SPKI
+# distrust fix (rustls/webpki#546). Keep this published, native-only floor until
+# our TLS dependencies require the fixed verifier themselves.
+rustls-webpki = { workspace = true }
+tokio = { workspace = true, features = ["full", "tracing"] }
+tokio-rustls = { workspace = true }
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+aws-lc-sys = { version = "0.41", features = ["bindgen"] }
 
 [dev-dependencies]
 assert_matches = { workspace = true }

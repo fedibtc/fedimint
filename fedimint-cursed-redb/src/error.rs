@@ -1,5 +1,5 @@
 use fedimint_core::db::DatabaseError;
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
 use fedimint_db_locked::DbLockError;
 
 /// Why [`MemAndRedb::new`](crate::MemAndRedb::new) could not open a database.
@@ -9,17 +9,17 @@ use fedimint_db_locked::DbLockError;
 #[non_exhaustive]
 pub enum MemAndRedbOpenError {
     /// The database path has no parent directory to create.
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
     #[error("db path must have a base dir")]
     NoBaseDir,
 
     /// The parent directory of the database could not be created.
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
     #[error(transparent)]
     CreateDir(#[from] std::io::Error),
 
     /// The lock file next to the database could not be opened or locked.
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
     #[error(transparent)]
     Lock(#[from] DbLockError),
 

@@ -4,11 +4,11 @@ use std::ops::Mul;
 
 use bitcoin_hashes::{Hash, sha256};
 pub use bls12_381::{G1Affine, G2Affine};
-use bls12_381::{G1Projective, G2Projective, Scalar, pairing};
-use fedimint_core::bls12_381_serde;
+use bls12_381::{G1Projective, Scalar};
 use fedimint_core::encoding::{Decodable, Encodable};
+use fedimint_core::{bls_host, bls12_381_serde};
+use group::Curve;
 use group::ff::Field;
-use group::{Curve, Group};
 use rand_chacha::ChaChaRng;
 use rand_chacha::rand_core::SeedableRng;
 use serde::{Deserialize, Serialize};
@@ -56,7 +56,7 @@ pub fn encrypt_preimage(
     let encrypted_preimage = xor_with_hash(*preimage, &agg_dk);
 
     let ephemeral_sk = derive_ephemeral_sk(encryption_seed);
-    let ephemeral_pk = G1Projective::generator().mul(ephemeral_sk).to_affine();
+    let ephemeral_pk = bls_host::g1_mul(&G1Affine::generator(), &ephemeral_sk);
     let ephemeral_signature = hash_to_message(&encrypted_preimage, &ephemeral_pk, commitment)
         .mul(ephemeral_sk)
         .to_affine();
@@ -72,12 +72,10 @@ pub fn derive_agg_dk(
     agg_pk: &AggregatePublicKey,
     encryption_seed: &[u8; 32],
 ) -> AggregateDecryptionKey {
-    AggregateDecryptionKey(
-        agg_pk
-            .0
-            .mul(derive_ephemeral_sk(encryption_seed))
-            .to_affine(),
-    )
+    AggregateDecryptionKey(bls_host::g1_mul(
+        &agg_pk.0,
+        &derive_ephemeral_sk(encryption_seed),
+    ))
 }
 
 fn derive_ephemeral_sk(encryption_seed: &[u8; 32]) -> Scalar {
@@ -119,14 +117,14 @@ fn hash_to_message(
 
     let seed = sha256::Hash::from_engine(engine).to_byte_array();
 
-    G2Projective::random(&mut ChaChaRng::from_seed(seed)).to_affine()
+    bls_host::g2_from_seed(seed)
 }
 
 /// Verifying a ciphertext guarantees that it has not been malleated.
 pub fn verify_ciphertext(ct: &CipherText, commitment: &sha256::Hash) -> bool {
     let message = hash_to_message(&ct.encrypted_preimage, &ct.pk.0, commitment);
 
-    pairing(&G1Affine::generator(), &ct.signature.0) == pairing(&ct.pk.0, &message)
+    bls_host::pairing_eq(&G1Affine::generator(), &ct.signature.0, &ct.pk.0, &message)
 }
 
 pub fn decrypt_preimage(ct: &CipherText, agg_dk: &AggregateDecryptionKey) -> [u8; 32] {
@@ -142,17 +140,19 @@ pub fn verify_agg_dk(
 ) -> bool {
     let message = hash_to_message(&ct.encrypted_preimage, &ct.pk.0, commitment);
 
-    assert_eq!(
-        pairing(&G1Affine::generator(), &ct.signature.0),
-        pairing(&ct.pk.0, &message)
-    );
+    assert!(bls_host::pairing_eq(
+        &G1Affine::generator(),
+        &ct.signature.0,
+        &ct.pk.0,
+        &message
+    ));
 
     // Since the ciphertext is valid its signature is the ecdh point of the message
     // and the ephemeral public key. Hence, the following equation holds if and only
     // if the aggregate decryption key is the ecdh point of the ephemeral public key
     // and the aggregate public key.
 
-    pairing(&agg_dk.0, &message) == pairing(&agg_pk.0, &ct.signature.0)
+    bls_host::pairing_eq(&agg_dk.0, &message, &agg_pk.0, &ct.signature.0)
 }
 
 pub fn create_dk_share(sks: &SecretKeyShare, ct: &CipherText) -> DecryptionKeyShare {
@@ -168,17 +168,19 @@ pub fn verify_dk_share(
 ) -> bool {
     let message = hash_to_message(&ct.encrypted_preimage, &ct.pk.0, commitment);
 
-    assert_eq!(
-        pairing(&G1Affine::generator(), &ct.signature.0),
-        pairing(&ct.pk.0, &message)
-    );
+    assert!(bls_host::pairing_eq(
+        &G1Affine::generator(),
+        &ct.signature.0,
+        &ct.pk.0,
+        &message
+    ));
 
     // Since the ciphertext is valid its signature is the ecdh point of the message
     // and the ephemeral public key. Hence, the following equation holds if and only
     // if the decryption key share is the ecdh point of the ephemeral public key and
     // the public key share.
 
-    pairing(&dks.0, &message) == pairing(&pks.0, &ct.signature.0)
+    bls_host::pairing_eq(&dks.0, &message, &pks.0, &ct.signature.0)
 }
 
 pub fn aggregate_dk_shares(shares: &BTreeMap<u64, DecryptionKeyShare>) -> AggregateDecryptionKey {

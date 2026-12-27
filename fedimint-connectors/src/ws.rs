@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use fedimint_core::module::{ApiMethod, ApiRequestErased};
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
 use fedimint_core::rustls::install_crypto_provider;
 use fedimint_core::util::{FmtCompact as _, SafeUrl};
 use fedimint_core::{apply, async_trait_maybe_send};
@@ -10,10 +10,10 @@ use fedimint_logging::LOG_NET_WS;
 use jsonrpsee_core::client::ClientT;
 pub use jsonrpsee_core::client::Error as JsonRpcClientError;
 use jsonrpsee_types::ErrorCode;
-#[cfg(target_family = "wasm")]
+#[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
 use jsonrpsee_wasm_client::{Client as WsClient, WasmClientBuilder as WsClientBuilder};
 #[allow(unused)]
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
 use jsonrpsee_ws_client::{WsClient, WsClientBuilder};
 use serde_json::Value;
 use tracing::trace;
@@ -41,7 +41,7 @@ impl WebsocketConnector {
     ) -> ServerResult<Arc<WsClient>> {
         trace!(target: LOG_NET_WS, %url, "Creating new websocket connection");
 
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
         let mut client = {
             use jsonrpsee_ws_client::{CustomCertStore, WsClientBuilder};
             use tokio_rustls::rustls::RootCertStore;
@@ -60,11 +60,11 @@ impl WebsocketConnector {
                 .with_custom_cert_store(tls_cfg)
         };
 
-        #[cfg(target_family = "wasm")]
+        #[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
         let client = WsClientBuilder::default().max_concurrent_requests(u16::MAX as usize);
 
         if let Some(api_secret) = api_secret {
-            #[cfg(not(target_family = "wasm"))]
+            #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
             {
                 // on native platforms, jsonrpsee-client ignores `user:pass@...` in the Url,
                 // but we can set up the headers manually
@@ -83,7 +83,7 @@ impl WebsocketConnector {
 
                 client = client.set_headers(headers);
             }
-            #[cfg(target_family = "wasm")]
+            #[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
             {
                 // on wasm, url will be handled by the browser, which should take care of
                 // `user:pass@...`

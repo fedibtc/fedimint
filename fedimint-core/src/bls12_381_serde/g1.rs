@@ -11,6 +11,6 @@ pub fn deserialize<'d, D: Deserializer<'d>>(d: D) -> Result<G1Affine, D::Error> 
 
     serdect::array::deserialize_hex_or_bin(&mut byte_array, d)?;
 
-    Option::from(G1Affine::from_compressed(&byte_array))
+    crate::bls_host::g1_decode(&byte_array)
         .ok_or_else(|| Error::custom("Could not decode compressed group element"))
 }

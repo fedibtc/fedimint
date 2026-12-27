@@ -257,7 +257,7 @@ impl FromStr for SafeUrl {
 
 /// Write out a new file (like [`std::fs::write`] but fails if file already
 /// exists)
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
 pub fn write_new<P: AsRef<Path>, C: AsRef<[u8]>>(path: P, contents: C) -> io::Result<()> {
     let mut file = fs::File::options()
         .write(true)
@@ -268,7 +268,7 @@ pub fn write_new<P: AsRef<Path>, C: AsRef<[u8]>>(path: P, contents: C) -> io::Re
     Ok(())
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
 pub fn write_overwrite<P: AsRef<Path>, C: AsRef<[u8]>>(path: P, contents: C) -> io::Result<()> {
     fs::File::options()
         .write(true)
@@ -278,7 +278,7 @@ pub fn write_overwrite<P: AsRef<Path>, C: AsRef<[u8]>>(path: P, contents: C) -> 
         .write_all(contents.as_ref())
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
 pub async fn write_overwrite_async<P: AsRef<Path>, C: AsRef<[u8]>>(
     path: P,
     contents: C,
@@ -293,7 +293,7 @@ pub async fn write_overwrite_async<P: AsRef<Path>, C: AsRef<[u8]>>(
         .await
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
 pub async fn write_new_async<P: AsRef<Path>, C: AsRef<[u8]>>(
     path: P,
     contents: C,

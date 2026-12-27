@@ -58,13 +58,13 @@ pub struct MemAndRedbTransaction<'a> {
 
 mod error;
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
 mod native;
 
-#[cfg(any(test, target_family = "wasm"))]
+#[cfg(any(test, all(target_family = "wasm", not(target_os = "wasi"))))]
 mod read_exact;
 
-#[cfg(target_family = "wasm")]
+#[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
 mod wasm;
 
 impl MemAndRedb {
@@ -250,5 +250,5 @@ impl<'a> IRawDatabaseTransaction for MemAndRedbTransaction<'a> {
     }
 }
 
-#[cfg(all(test, not(target_family = "wasm")))]
+#[cfg(all(test, not(all(target_family = "wasm", not(target_os = "wasi")))))]
 mod tests;

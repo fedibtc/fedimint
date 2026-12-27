@@ -66,12 +66,11 @@ impl SignedApiAnnouncement {
     /// Returns true if the signature is valid for the given public key.
     pub fn verify<C: secp256k1::Verification>(
         &self,
-        ctx: &secp256k1::Secp256k1<C>,
+        _ctx: &secp256k1::Secp256k1<C>,
         pk: &secp256k1::PublicKey,
     ) -> bool {
         let msg = Message::from_digest(*self.api_announcement.tagged_hash().as_ref());
-        ctx.verify_schnorr(&self.signature, &msg, &pk.x_only_public_key().0)
-            .is_ok()
+        crate::bls_host::verify_schnorr(&self.signature, &msg, &pk.x_only_public_key().0).is_ok()
     }
 }
 

@@ -78,7 +78,8 @@ impl RecoveryFromHistory for MintRecovery {
                     config.tbs_pks.clone(),
                     config.peer_tbs_pks.clone(),
                     &secret,
-                ),
+                )
+                .await,
                 secret,
                 client_ctx: args.context(),
             },
@@ -368,7 +369,7 @@ impl fmt::Debug for MintRecoveryStateV2 {
 }
 
 impl MintRecoveryStateV2 {
-    pub fn from_backup(
+    pub async fn from_backup(
         backup: EcashBackupV0,
         gap_limit: u64,
         tbs_pks: Tiered<AggregatePublicKey>,
@@ -409,16 +410,20 @@ impl MintRecoveryStateV2 {
         };
 
         for amount in amount_tiers {
-            s.fill_initial_pending_nonces(amount, secret);
+            s.fill_initial_pending_nonces(amount, secret).await;
         }
 
         s
     }
 
     /// Fill each tier pool to the gap limit
-    fn fill_initial_pending_nonces(&mut self, amount: Amount, secret: &DerivableSecret) {
-        for _ in 0..self.gap_limit {
+    async fn fill_initial_pending_nonces(&mut self, amount: Amount, secret: &DerivableSecret) {
+        for n in 0..self.gap_limit {
             self.add_next_pending_nonce_in_pending_pool(amount, secret);
+            // As in `RecoveryStateV2::new`.
+            if n % 10 == 9 {
+                tokio::task::yield_now().await;
+            }
         }
     }
 
@@ -605,7 +610,11 @@ pub struct RecoveryStateV2 {
 }
 
 impl RecoveryStateV2 {
-    pub fn new(total_items: u64, amount_tiers: Vec<Amount>, secret: &DerivableSecret) -> Self {
+    pub async fn new(
+        total_items: u64,
+        amount_tiers: Vec<Amount>,
+        secret: &DerivableSecret,
+    ) -> Self {
         let mut state = Self {
             next_index: 0,
             total_items,
@@ -616,7 +625,12 @@ impl RecoveryStateV2 {
         };
 
         for amount in amount_tiers {
-            state.add_pending_nonces(amount, GAP_LIMIT, secret);
+            // Thousands of multiplications: without the pauses nothing else
+            // runs for seconds on a target with a single thread.
+            for _ in 0..GAP_LIMIT / 10 {
+                state.add_pending_nonces(amount, 10, secret);
+                tokio::task::yield_now().await;
+            }
         }
 
         state

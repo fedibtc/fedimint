@@ -1,10 +1,13 @@
 pub mod error;
 pub mod http;
 pub mod iroh;
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
 pub mod iroh_metrics;
 pub mod metrics;
-#[cfg(all(feature = "tor", not(target_family = "wasm")))]
+#[cfg(all(
+    feature = "tor",
+    not(all(target_family = "wasm", not(target_os = "wasi")))
+))]
 pub mod tor;
 pub mod ws;
 
@@ -370,7 +373,10 @@ impl ConnectorRegistryBuilder {
         }
 
         match self.ws_force_tor {
-            #[cfg(all(feature = "tor", not(target_family = "wasm")))]
+            #[cfg(all(
+                feature = "tor",
+                not(all(target_family = "wasm", not(target_os = "wasi")))
+            ))]
             true => {
                 use crate::tor::TorConnector;
 

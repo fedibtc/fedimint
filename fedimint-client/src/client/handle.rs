@@ -2,11 +2,11 @@ use std::ops;
 use std::sync::Arc;
 use std::time::Duration;
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
 use fedimint_core::runtime;
 use fedimint_core::util::FmtCompact as _;
 use fedimint_logging::LOG_CLIENT;
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
 use tokio::runtime::{Handle as RuntimeHandle, RuntimeFlavor};
 use tracing::{Instrument as _, debug, error, trace, warn};
 
@@ -162,20 +162,20 @@ impl Drop for ClientHandle {
         // without a runtime context, e.g. when the last handle is dropped while
         // unwinding from a panic. Destructors must never panic, so all these
         // cases fall back to a non-blocking partial shutdown.
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
         let runtime_handle = RuntimeHandle::try_current();
-        #[cfg(target_family = "wasm")]
+        #[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
         let can_block = false;
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
         let can_block = runtime_handle
             .as_ref()
             .is_ok_and(|handle| handle.runtime_flavor() != RuntimeFlavor::CurrentThread);
         if !can_block {
             let inner = self.inner.take().expect("Must have inner client set");
             inner.executor.stop_executor();
-            #[cfg(target_family = "wasm")]
+            #[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
             let reason = "on wasm";
-            #[cfg(not(target_family = "wasm"))]
+            #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
             // `can_block` is false, so an existing runtime must be current-thread flavored.
             let reason = if runtime_handle.is_ok() {
                 "on current thread runtime"
@@ -193,7 +193,7 @@ impl Drop for ClientHandle {
             .in_scope(|| {
                 debug!(target: LOG_CLIENT, "Shutting down the Client on last handle drop");
             });
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
         runtime::block_in_place(|| {
             runtime::block_on(self.shutdown_inner());
         });

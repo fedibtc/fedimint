@@ -49,6 +49,8 @@ use fedimint_client_module::module::{
 use fedimint_client_module::sm::{Context, DynState, ModuleNotifier, State, StateTransition};
 use fedimint_client_module::{DynGlobalClientContext, sm_enum_variant_translation};
 use fedimint_core::base32::{self, FEDIMINT_PREFIX};
+#[cfg(target_os = "wasi")]
+use fedimint_core::bls_host::{Search, search};
 use fedimint_core::config::FederationId;
 use fedimint_core::core::{IntoDynInstance, ModuleInstanceId, ModuleKind, OperationId};
 use fedimint_core::db::{DatabaseTransaction, DatabaseVersion, IDatabaseTransactionOpsCoreTyped};
@@ -394,6 +396,18 @@ impl ClientModuleInit for MintClientInit {
         fedimint_core::task::spawn("mintv2-tweak-grinder", async move {
             loop {
                 let tweak: [u8; 16] = thread_rng().r#gen();
+
+                // The embedder starts at a new random tweak every time, so that the
+                // tweaks it finds have nothing in common.
+                #[cfg(target_os = "wasi")]
+                let tweak = {
+                    let range = [&tweak[..], &filter, &(1u64 << 20).to_le_bytes()].concat();
+                    match search(Search::MintTweak, &range).await {
+                        Some(Some(found)) => found.try_into().unwrap_or(tweak),
+                        Some(None) => continue,
+                        None => tweak,
+                    }
+                };
 
                 if !issuance::check_tweak(tweak, filter) {
                     continue;

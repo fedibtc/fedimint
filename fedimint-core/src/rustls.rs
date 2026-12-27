@@ -1,17 +1,19 @@
 use tokio::sync::OnceCell;
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
 use tokio_rustls::rustls::crypto::CryptoProvider;
 
 static INSTALL_CRYPTO: OnceCell<()> = OnceCell::const_new();
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
 pub async fn install_crypto_provider() {
     use fedimint_logging::LOG_CORE;
     use tracing::warn;
 
     INSTALL_CRYPTO
         .get_or_init(|| async {
-            if crypto_provider().install_default().is_err() {
+            if CryptoProvider::get_default().is_none()
+                && crypto_provider().install_default().is_err()
+            {
                 warn!(
                     target: LOG_CORE,
                     "Failed to install rustls crypto provider. Hopefully harmless."
@@ -29,9 +31,15 @@ pub async fn install_crypto_provider() {
 /// `ClientHello`. The list is explicit because rustls only puts the hybrid
 /// first when some crate in the build enables its `prefer-post-quantum`
 /// feature.
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
 pub fn crypto_provider() -> CryptoProvider {
     use tokio_rustls::rustls::crypto::aws_lc_rs::{self, kx_group};
+
+    // An embedder can install its own version of this provider before
+    #[cfg(target_os = "wasi")]
+    if let Some(p) = CryptoProvider::get_default() {
+        return p.as_ref().clone();
+    }
 
     CryptoProvider {
         kx_groups: vec![

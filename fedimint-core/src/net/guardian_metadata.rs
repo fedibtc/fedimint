@@ -193,13 +193,13 @@ impl SignedGuardianMetadata {
     /// the timestamp is not too far in the future relative to `now`.
     pub fn verify<C: secp256k1::Verification>(
         &self,
-        ctx: &secp256k1::Secp256k1<C>,
+        _ctx: &secp256k1::Secp256k1<C>,
         pk: &secp256k1::PublicKey,
         now: std::time::Duration,
     ) -> Result<(), VerificationError> {
         // First check the signature
         let msg = Message::from_digest(*self.tagged_hash().as_ref());
-        ctx.verify_schnorr(&self.signature, &msg, &pk.x_only_public_key().0)
+        crate::bls_host::verify_schnorr(&self.signature, &msg, &pk.x_only_public_key().0)
             .map_err(|_| VerificationError::InvalidSignature)?;
 
         // Then check the timestamp isn't too far in the future

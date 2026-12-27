@@ -451,8 +451,8 @@ fn a_share_from_a_peer_we_have_no_key_for_names_the_peer() {
     assert_matches!(err, VerifyBlindShareError::UnknownPeer { peer: p } if p == peer);
 }
 
-#[test]
-fn slice_recovery_extends_gap_window_from_latest_used_index() {
+#[tokio::test]
+async fn slice_recovery_extends_gap_window_from_latest_used_index() {
     use fedimint_core::bitcoin::hashes::hash160;
     use fedimint_core::encoding::Encodable as _;
     use fedimint_core::secp256k1::SECP256K1;
@@ -474,7 +474,7 @@ fn slice_recovery_extends_gap_window_from_latest_used_index() {
             .consensus_hash::<hash160::Hash>()
     };
 
-    let mut state = RecoveryStateV2::new(0, vec![amount], &secret);
+    let mut state = RecoveryStateV2::new(0, vec![amount], &secret).await;
 
     // Each used index is within the gap limit (100) of the previous one.
     for idx in [50, 149, 200] {

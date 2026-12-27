@@ -1,4 +1,4 @@
-#![cfg_attr(target_family = "wasm", allow(dead_code))]
+#![cfg_attr(all(target_family = "wasm", not(target_os = "wasi")), allow(dead_code))]
 
 mod inner;
 
@@ -336,8 +336,11 @@ impl TaskGroup {
         }
     }
 
-    #[cfg_attr(not(target_family = "wasm"), ::async_recursion::async_recursion)]
-    #[cfg_attr(target_family = "wasm", ::async_recursion::async_recursion(?Send))]
+    #[cfg_attr(
+        not(all(target_family = "wasm", not(target_os = "wasi"))),
+        ::async_recursion::async_recursion
+    )]
+    #[cfg_attr(all(target_family = "wasm", not(target_os = "wasi")), ::async_recursion::async_recursion(?Send))]
     pub async fn join_all_inner(self, deadline: Option<SystemTime>, errors: &mut Vec<JoinError>) {
         self.inner.join_all(deadline, errors).await;
     }
@@ -458,8 +461,8 @@ impl Future for TaskShutdownToken {
 #[macro_export]
 macro_rules! async_trait_maybe_send {
     ($($tt:tt)*) => {
-        #[cfg_attr(not(target_family = "wasm"), ::async_trait::async_trait)]
-        #[cfg_attr(target_family = "wasm", ::async_trait::async_trait(?Send))]
+        #[cfg_attr(not(all(target_family = "wasm", not(target_os = "wasi"))), ::async_trait::async_trait)]
+        #[cfg_attr(all(target_family = "wasm", not(target_os = "wasi")), ::async_trait::async_trait(?Send))]
         $($tt)*
     };
 }
@@ -474,7 +477,7 @@ macro_rules! async_trait_maybe_send {
 /// use fedimint_core::{apply, maybe_add_send};
 /// type Foo = maybe_add_send!(dyn Any);
 /// ```
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
 #[macro_export]
 macro_rules! maybe_add_send {
     ($($tt:tt)*) => {
@@ -489,7 +492,7 @@ macro_rules! maybe_add_send {
 /// ```rust
 /// type Foo = maybe_add_send!(dyn Any);
 /// ```
-#[cfg(target_family = "wasm")]
+#[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
 #[macro_export]
 macro_rules! maybe_add_send {
     ($($tt:tt)*) => {
@@ -498,7 +501,7 @@ macro_rules! maybe_add_send {
 }
 
 /// See `maybe_add_send`
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
 #[macro_export]
 macro_rules! maybe_add_send_sync {
     ($($tt:tt)*) => {
@@ -507,7 +510,7 @@ macro_rules! maybe_add_send_sync {
 }
 
 /// See `maybe_add_send`
-#[cfg(target_family = "wasm")]
+#[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
 #[macro_export]
 macro_rules! maybe_add_send_sync {
     ($($tt:tt)*) => {
@@ -519,34 +522,34 @@ macro_rules! maybe_add_send_sync {
 ///
 /// On wasm, most types don't implement `Send` because JS types can not sent
 /// between workers directly.
-#[cfg(target_family = "wasm")]
+#[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
 pub trait MaybeSend {}
 
 /// `MaybeSend` is no-op on wasm and `Send` on non wasm.
 ///
 /// On wasm, most types don't implement `Send` because JS types can not sent
 /// between workers directly.
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
 pub trait MaybeSend: Send {}
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
 impl<T: Send> MaybeSend for T {}
 
-#[cfg(target_family = "wasm")]
+#[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
 impl<T> MaybeSend for T {}
 
 /// `MaybeSync` is no-op on wasm and `Sync` on non wasm.
-#[cfg(target_family = "wasm")]
+#[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
 pub trait MaybeSync {}
 
 /// `MaybeSync` is no-op on wasm and `Sync` on non wasm.
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
 pub trait MaybeSync: Sync {}
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
 impl<T: Sync> MaybeSync for T {}
 
-#[cfg(target_family = "wasm")]
+#[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
 impl<T> MaybeSync for T {}
 
 // Used in tests when sleep functionality is desired so it can be logged.

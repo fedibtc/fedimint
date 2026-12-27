@@ -5,7 +5,7 @@ use tracing::warn;
 
 pub const FM_DISCOVER_API_VERSION_TIMEOUT_ENV: &str = "FM_DISCOVER_API_VERSION_TIMEOUT";
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
 pub fn get_discover_api_version_timeout() -> Duration {
     use fedimint_core::util::FmtCompact as _;
 
@@ -22,7 +22,7 @@ pub fn get_discover_api_version_timeout() -> Duration {
     Duration::from_mins(1)
 }
 
-#[cfg(target_family = "wasm")]
+#[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
 pub fn get_discover_api_version_timeout() -> Duration {
     Duration::from_secs(60)
 }

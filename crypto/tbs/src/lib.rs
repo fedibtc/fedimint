@@ -6,31 +6,27 @@
 use std::collections::BTreeMap;
 use std::io::Write;
 
-use bls12_381::{G1Affine, G1Projective, G2Affine, G2Projective, Scalar, pairing};
+use bls12_381::{G1Affine, G1Projective, G2Affine, G2Projective, Scalar};
 use fedimint_core::bitcoin::hashes::sha256;
 use fedimint_core::encoding::{Decodable, Encodable};
-use fedimint_core::{BitcoinHash, bls12_381_serde};
+use fedimint_core::{BitcoinHash, bls_host, bls12_381_serde};
+use group::Curve;
 use group::ff::Field;
-use group::{Curve, Group};
 use hex::encode;
-use rand::SeedableRng;
 use rand::rngs::OsRng;
-use rand_chacha::ChaChaRng;
 use serde::{Deserialize, Serialize};
 use sha3::Digest;
 
 const HASH_TAG: &[u8] = b"TBS_BLS12-381_";
 const FINGERPRINT_TAG: &[u8] = b"TBS_KFP24_";
 
-fn hash_bytes_to_g1(data: &[u8]) -> G1Projective {
+fn hash_bytes_to_g1(data: &[u8]) -> G1Affine {
     let mut hash_engine = sha3::Sha3_256::new();
 
     hash_engine.update(HASH_TAG);
     hash_engine.update(data);
 
-    let mut prng = ChaChaRng::from_seed(hash_engine.finalize().into());
-
-    G1Projective::random(&mut prng)
+    bls_host::g1_from_seed(hash_engine.finalize().into())
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Encodable, Decodable, Serialize, Deserialize)]
@@ -121,7 +117,7 @@ impl ::core::fmt::Display for BlindingKey {
 
 impl Message {
     pub fn from_bytes(msg: &[u8]) -> Message {
-        Message(hash_bytes_to_g1(msg).to_affine())
+        Message(hash_bytes_to_g1(msg))
     }
 
     /// Creates a [`Message`] by hashing the input bytes with SHA-256 using
@@ -140,14 +136,12 @@ impl Message {
 
         let seed = sha256::Hash::from_engine(engine).to_byte_array();
 
-        Message(G1Projective::random(&mut ChaChaRng::from_seed(seed)).to_affine())
+        Message(bls_host::g1_from_seed(seed))
     }
 }
 
 pub fn blind_message(msg: Message, blinding_key: BlindingKey) -> BlindedMessage {
-    let blinded_msg = msg.0 * blinding_key.0;
-
-    BlindedMessage(blinded_msg.to_affine())
+    BlindedMessage(bls_host::g1_mul(&msg.0, &blinding_key.0))
 }
 
 pub fn sign_message(msg: BlindedMessage, sks: SecretKeyShare) -> BlindedSignatureShare {
@@ -160,7 +154,7 @@ pub fn verify_signature_share(
     sig: BlindedSignatureShare,
     pk: PublicKeyShare,
 ) -> bool {
-    pairing(&msg.0, &pk.0) == pairing(&sig.0, &G2Affine::generator())
+    bls_host::pairing_eq(&msg.0, &pk.0, &sig.0, &G2Affine::generator())
 }
 
 /// Combines the exact threshold of valid blinded signature shares to a blinded
@@ -192,7 +186,9 @@ pub fn aggregate_signature_shares(
         )
         .into_iter()
         .zip(shares.values())
-        .map(|(lagrange_multiplier, share)| lagrange_multiplier * share.0)
+        .map(|(lagrange_multiplier, share)| {
+            G1Projective::from(bls_host::g1_mul(&share.0, &lagrange_multiplier))
+        })
         .reduce(|a, b| a + b)
         .expect("We have at least one share")
         .to_affine(),
@@ -251,19 +247,18 @@ pub fn verify_blinded_signature(
     sig: BlindedSignature,
     pk: AggregatePublicKey,
 ) -> bool {
-    pairing(&msg.0, &pk.0) == pairing(&sig.0, &G2Affine::generator())
+    bls_host::pairing_eq(&msg.0, &pk.0, &sig.0, &G2Affine::generator())
 }
 
 pub fn unblind_signature(blinding_key: BlindingKey, blinded_sig: BlindedSignature) -> Signature {
-    let sig = blinded_sig.0
-        * blinding_key.0.invert().expect(
+    let sig = bls_host::g1_mul(&blinded_sig.0, &blinding_key.0.invert().expect(
             "scalar inversion only fails for zero, which keygen only produces with negligible probability",
-        );
-    Signature(sig.to_affine())
+        ));
+    Signature(sig)
 }
 
 pub fn verify(msg: Message, sig: Signature, pk: AggregatePublicKey) -> bool {
-    pairing(&msg.0, &pk.0) == pairing(&sig.0, &G2Affine::generator())
+    bls_host::pairing_eq(&msg.0, &pk.0, &sig.0, &G2Affine::generator())
 }
 
 #[cfg(test)]

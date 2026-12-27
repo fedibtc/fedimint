@@ -184,9 +184,9 @@ pub trait FederationApiExt: IRawFederationApi {
         // NOTE: `FuturesUnordered` is a footgun, but all we do here is poll
         // completed results from it. Processing a result may await its
         // verification, during which the remaining requests simply pause.
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
         let mut futures = FuturesUnordered::<Pin<Box<dyn Future<Output = _> + Send>>>::new();
-        #[cfg(target_family = "wasm")]
+        #[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
         let mut futures = FuturesUnordered::<Pin<Box<dyn Future<Output = _>>>>::new();
 
         for peer in self.all_peers() {
@@ -270,9 +270,9 @@ pub trait FederationApiExt: IRawFederationApi {
         // NOTE: `FuturesUnordered` is a footgun, but all we do here is poll
         // completed results from it. Processing a result may await its
         // verification, during which the remaining requests simply pause.
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
         let mut futures = FuturesUnordered::<Pin<Box<dyn Future<Output = _> + Send>>>::new();
-        #[cfg(target_family = "wasm")]
+        #[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
         let mut futures = FuturesUnordered::<Pin<Box<dyn Future<Output = _>>>>::new();
 
         for peer in self.all_peers() {
