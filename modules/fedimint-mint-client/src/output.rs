@@ -609,6 +609,25 @@ impl MintOutputStatesCreatedMulti {
                 )));
             }
 
+            #[cfg(target_os = "wasi")]
+            tbs::verify_signature_shares_ahead(outcomes.iter().enumerate().filter_map(
+                |(i, outcome)| {
+                    let (amount, request) = issuance_requests_clone
+                        .get(&(common.out_point_range.start_idx() + i as u64))?;
+                    let outcome = deserialize_outcome::<MintOutputOutcome>(
+                        outcome.as_ref()?,
+                        &module_decoder,
+                    )
+                    .ok()?;
+                    let key = tbs_pks.get(&peer)?.tier(amount).ok()?;
+                    Some((
+                        request.blinded_message(),
+                        outcome.ensure_v0_ref().ok()?.0,
+                        *key,
+                    ))
+                },
+            ));
+
             // Verify each outcome and extract valid blind signature shares
             // If ANY share is invalid, reject the ENTIRE response from this guardian
             let mut verified_shares = Vec::with_capacity(outcomes.len());

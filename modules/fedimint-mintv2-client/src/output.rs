@@ -215,6 +215,16 @@ pub fn verify_blind_shares(
         return Err(VerifyBlindSharesError::ShareCount);
     }
 
+    tbs::verify_signature_shares_ahead(outputs.iter().zip(&signature_shares).filter_map(
+        |((denomination, blinded_message), share)| {
+            Some((
+                *blinded_message,
+                *share,
+                *tbs_pks.get(denomination)?.get(&peer)?,
+            ))
+        },
+    ));
+
     for ((denomination, blinded_message), share) in outputs.iter().zip(signature_shares.iter()) {
         let amount_key = tbs_pks
             .get(denomination)

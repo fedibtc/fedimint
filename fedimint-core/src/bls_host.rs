@@ -78,6 +78,24 @@ pub fn pairing_eq(a: &G1Affine, b: &G2Affine, c: &G1Affine, d: &G2Affine) -> boo
     pairing(a, b) == pairing(c, d)
 }
 
+/// Lets the embedder check e(a, b) == e(c, d) for all of these on several
+/// threads. It keeps the answers for `pairing_eq`, which has to be called all
+/// the same.
+pub fn pairings_ahead(questions: impl Iterator<Item = (G1Affine, G2Affine, G1Affine, G2Affine)>) {
+    #[cfg(target_os = "wasi")]
+    if let Some(run) = host::RUN.get() {
+        let questions: Vec<u8> = questions
+            .flat_map(|(a, b, c, d)| {
+                let (a, b) = (a.to_uncompressed(), b.to_uncompressed());
+                [&a[..], &b, &c.to_uncompressed(), &d.to_uncompressed()].concat()
+            })
+            .collect();
+        run(20, &questions);
+    }
+    #[cfg(not(target_os = "wasi"))]
+    drop(questions);
+}
+
 /// The keypair of a secret key. The public half is a multiplication.
 pub fn keypair(secret: &[u8; 32]) -> Result<secp256k1::Keypair, secp256k1::Error> {
     #[cfg(target_os = "wasi")]

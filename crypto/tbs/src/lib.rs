@@ -157,6 +157,16 @@ pub fn verify_signature_share(
     bls_host::pairing_eq(&msg.0, &pk.0, &sig.0, &G2Affine::generator())
 }
 
+/// Call this before [`verify_signature_share`] for many shares. It only saves
+/// time.
+pub fn verify_signature_shares_ahead(
+    shares: impl Iterator<Item = (BlindedMessage, BlindedSignatureShare, PublicKeyShare)>,
+) {
+    bls_host::pairings_ahead(
+        shares.map(|(msg, sig, pk)| (msg.0, pk.0, sig.0, G2Affine::generator())),
+    );
+}
+
 /// Combines the exact threshold of valid blinded signature shares to a blinded
 /// signature. The responsibility of verifying the shares and supplying
 /// exactly the necessary threshold of shares lies with the caller.
@@ -176,22 +186,29 @@ pub fn aggregate_signature_shares(
         );
     }
 
+    // Many notes at once have shares from the same peers.
+    thread_local! {
+        static LAST: std::cell::RefCell<(Vec<u64>, Vec<Scalar>)> = Default::default();
+    }
+    let multipliers = LAST.with_borrow_mut(|(peers, multipliers)| {
+        if !shares.keys().eq(peers.iter()) {
+            *peers = shares.keys().copied().collect();
+            *multipliers =
+                lagrange_multipliers(peers.iter().map(|peer| Scalar::from(peer + 1)).collect());
+        }
+        multipliers.clone()
+    });
+
     BlindedSignature(
-        lagrange_multipliers(
-            shares
-                .keys()
-                .cloned()
-                .map(|peer| Scalar::from(peer + 1))
-                .collect(),
-        )
-        .into_iter()
-        .zip(shares.values())
-        .map(|(lagrange_multiplier, share)| {
-            G1Projective::from(bls_host::g1_mul(&share.0, &lagrange_multiplier))
-        })
-        .reduce(|a, b| a + b)
-        .expect("We have at least one share")
-        .to_affine(),
+        multipliers
+            .into_iter()
+            .zip(shares.values())
+            .map(|(lagrange_multiplier, share)| {
+                G1Projective::from(bls_host::g1_mul(&share.0, &lagrange_multiplier))
+            })
+            .reduce(|a, b| a + b)
+            .expect("We have at least one share")
+            .to_affine(),
     )
 }
 

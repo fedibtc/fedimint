@@ -158,13 +158,9 @@ async fn create_client_db_with_v0_data(db: Database) {
 
     let backup = create_ecash_backup_v0(spendable_note, secret.clone());
 
-    let mint_recovery_state = MintRecoveryState::V2(MintRecoveryStateV2::from_backup(
-        backup,
-        10,
-        tbs_pks,
-        pub_key_shares,
-        &secret,
-    ));
+    let mint_recovery_state = MintRecoveryState::V2(
+        MintRecoveryStateV2::from_backup(backup, 10, tbs_pks, pub_key_shares, &secret).await,
+    );
 
     MintRecovery::store_finalized(&mut dbtx.to_ref_nc(), true).await;
     dbtx.insert_new_entry(
