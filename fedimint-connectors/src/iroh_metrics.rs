@@ -178,6 +178,15 @@ struct Endpoints {
 impl Endpoints {
     /// Every role's total, after retiring the endpoints that are gone.
     fn totals(&mut self) -> BTreeMap<IrohEndpointRole, Reading> {
+        self.retire_orphaned();
+        let mut totals = self.retired.clone();
+        for (role, counters) in &self.live {
+            totals.entry(*role).or_default().add(&counters.read());
+        }
+        totals
+    }
+
+    fn retire_orphaned(&mut self) {
         let retired = &mut self.retired;
         self.live.retain(|(role, counters)| {
             if counters.is_orphaned() {
@@ -187,11 +196,6 @@ impl Endpoints {
                 true
             }
         });
-        let mut totals = self.retired.clone();
-        for (role, counters) in &self.live {
-            totals.entry(*role).or_default().add(&counters.read());
-        }
-        totals
     }
 }
 
@@ -373,12 +377,10 @@ impl IrohEndpointMetrics {
     }
 
     fn add(&self, role: IrohEndpointRole, counters: Counters) {
-        self.0
-            .endpoints
-            .lock()
-            .expect("lock poisoned")
-            .live
-            .push((role, counters));
+        let mut endpoints = self.0.endpoints.lock().expect("lock poisoned");
+        // Also here, for a process that replaces endpoints but is never scraped
+        endpoints.retire_orphaned();
+        endpoints.live.push((role, counters));
     }
 
     /// Exports the byte counters of an Iroh 0.35 endpoint.
