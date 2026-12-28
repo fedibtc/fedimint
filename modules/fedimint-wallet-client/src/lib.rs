@@ -2083,15 +2083,7 @@ impl WalletClientModule {
             },
             move || {
                 stream! {
-                    match next_withdraw_state(&mut operation_stream).await {
-                        Some(WithdrawStates::Created(_)) => {
-                            yield WithdrawState::Created;
-                        },
-                        Some(s) => {
-                            panic!("Unexpected state {s:?}")
-                        },
-                        None => return,
-                    }
+                    yield WithdrawState::Created;
 
                     // TODO: get rid of awaiting change here, there has to be a better way to make tests deterministic
 
@@ -2101,18 +2093,20 @@ impl WalletClientModule {
                             .await_primary_module_outputs(operation_id, change)
                             .await;
 
-
-                    match next_withdraw_state(&mut operation_stream).await {
-                        Some(WithdrawStates::Aborted(inner)) => {
-                            yield WithdrawState::Failed(inner.error);
-                        },
-                        Some(WithdrawStates::Success(inner)) => {
-                            yield WithdrawState::Succeeded(inner.txid);
-                        },
-                        Some(s) => {
-                            panic!("Unexpected state {s:?}")
-                        },
-                        None => {},
+                    // The states come in no particular order: those from the database are sorted
+                    // by the device's clock, which may have been set back during the withdrawal.
+                    while let Some(state) = next_withdraw_state(&mut operation_stream).await {
+                        match state {
+                            WithdrawStates::Created(_) => {}
+                            WithdrawStates::Aborted(inner) => {
+                                yield WithdrawState::Failed(inner.error);
+                                return;
+                            }
+                            WithdrawStates::Success(inner) => {
+                                yield WithdrawState::Succeeded(inner.txid);
+                                return;
+                            }
+                        }
                     }
                 }
             },

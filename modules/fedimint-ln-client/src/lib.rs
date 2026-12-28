@@ -1696,80 +1696,66 @@ impl LightningClientModule {
                 let self_ref = client_ctx.self_ref();
 
                 let mut stream = self_ref.notifier.subscribe(operation_id).await;
-                let state = get_next_pay_state(&mut stream).await;
-                match state {
-                    Some(LightningPayStates::CreatedOutgoingLnContract(_)) => {
-                        yield LnPayState::Created;
-                    }
-                    Some(LightningPayStates::FundingRejected) => {
-                        yield LnPayState::Canceled;
-                        return;
-                    }
-                    Some(state) => {
-                        yield LnPayState::UnexpectedError { error_message: format!("Found unexpected state during lightning payment: {state:?}") };
-                        return;
-                    }
-                    None => {
-                        error!("Unexpected end of lightning pay state machine");
-                        return;
-                    }
-                }
+                yield LnPayState::Created;
 
-                let state = get_next_pay_state(&mut stream).await;
-                match state {
-                    Some(LightningPayStates::Funded(funded)) => {
-                        yield LnPayState::Funded { block_height: funded.timelock }
-                    }
-                    Some(state) => {
-                        yield LnPayState::UnexpectedError { error_message: format!("Found unexpected state during lightning payment: {state:?}") };
-                        return;
-                    }
-                    _ => {
-                        error!("Unexpected end of lightning pay state machine");
-                        return;
-                    }
-                }
+                // The states come in no particular order: those from the database are sorted by
+                // the device's clock, which may have been set back during the payment.
+                loop {
+                    match get_next_pay_state(&mut stream).await {
+                        #[allow(deprecated)]
+                        Some(LightningPayStates::CreatedOutgoingLnContract(_) | LightningPayStates::Refundable(_)) => {}
+                        Some(LightningPayStates::Funded(funded)) => {
+                            yield LnPayState::Funded { block_height: funded.timelock };
+                        }
+                        Some(LightningPayStates::FundingRejected) => {
+                            yield LnPayState::Canceled;
+                            return;
+                        }
+                        Some(LightningPayStates::Success(preimage)) => {
+                            if change.is_empty() {
+                                yield LnPayState::Success { preimage };
+                            } else {
+                                yield LnPayState::AwaitingChange;
+                                match client_ctx.await_primary_module_outputs(operation_id, change).await {
+                                    Ok(()) => {
+                                        yield LnPayState::Success { preimage };
+                                    }
+                                    Err(e) => {
+                                        yield LnPayState::UnexpectedError { error_message: format!("Error occurred while waiting for the change: {e:?}") };
+                                    }
+                                }
+                            }
+                            return;
+                        }
+                        Some(LightningPayStates::Refund(refund)) => {
+                            yield LnPayState::WaitingForRefund {
+                                error_reason: refund.error_reason.clone(),
+                            };
 
-                let state = get_next_pay_state(&mut stream).await;
-                match state {
-                    Some(LightningPayStates::Success(preimage)) => {
-                        if change.is_empty() {
-                            yield LnPayState::Success { preimage };
-                        } else {
-                            yield LnPayState::AwaitingChange;
-                            match client_ctx.await_primary_module_outputs(operation_id, change.clone()).await {
+                            match client_ctx.await_primary_module_outputs(operation_id, refund.out_points).await {
                                 Ok(()) => {
-                                    yield LnPayState::Success { preimage };
+                                    let gateway_error = GatewayPayError::GatewayInternalError { error_code: Some(500), error_message: refund.error_reason };
+                                    yield LnPayState::Refunded { gateway_error };
                                 }
                                 Err(e) => {
-                                    yield LnPayState::UnexpectedError { error_message: format!("Error occurred while waiting for the change: {e:?}") };
+                                    yield LnPayState::UnexpectedError {
+                                        error_message: format!("Error occurred trying to get refund. Refund was not successful: {e:?}"),
+                                    };
                                 }
                             }
+                            return;
                         }
-                    }
-                    Some(LightningPayStates::Refund(refund)) => {
-                        yield LnPayState::WaitingForRefund {
-                            error_reason: refund.error_reason.clone(),
-                        };
-
-                        match client_ctx.await_primary_module_outputs(operation_id, refund.out_points).await {
-                            Ok(()) => {
-                                let gateway_error = GatewayPayError::GatewayInternalError { error_code: Some(500), error_message: refund.error_reason };
-                                yield LnPayState::Refunded { gateway_error };
-                            }
-                            Err(e) => {
-                                yield LnPayState::UnexpectedError {
-                                    error_message: format!("Error occurred trying to get refund. Refund was not successful: {e:?}"),
-                                };
-                            }
+                        #[allow(deprecated)]
+                        Some(state @ (LightningPayStates::Refunded(_) | LightningPayStates::Failure(_))) => {
+                            yield LnPayState::UnexpectedError { error_message: format!("Found unexpected state during lightning payment: {state:?}") };
+                            return;
                         }
-                    }
-                    Some(state) => {
-                        yield LnPayState::UnexpectedError { error_message: format!("Found unexpected state during lightning payment: {state:?}") };
-                    }
-                    None => {
-                        error!("Unexpected end of lightning pay state machine");
-                        yield LnPayState::UnexpectedError { error_message: "Unexpected end of lightning pay state machine".to_string() };
+                        None => {
+                            // No update, because the payment may still go on: an error here would
+                            // be saved as its outcome.
+                            error!("Unexpected end of lightning pay state machine");
+                            return;
+                        }
                     }
                 }
             }
@@ -2469,6 +2455,11 @@ impl LightningClientModule {
                             error_message: format!(
                                 "LNv1 external payment was refunded: {gateway_error:?}"
                             ),
+                        });
+                    }
+                    LnPayState::Canceled => {
+                        final_state = Some(LightningPaymentOutcome::Failure {
+                            error_message: "LNv1 external payment funding was rejected".to_string(),
                         });
                     }
                     LnPayState::UnexpectedError { error_message } => {

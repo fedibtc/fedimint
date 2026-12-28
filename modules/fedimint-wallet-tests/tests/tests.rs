@@ -25,6 +25,7 @@ use fedimint_dummy_server::DummyInit;
 use fedimint_server::core::ServerModule;
 use fedimint_server_core::bitcoin_rpc::ServerBitcoinRpcMonitor;
 use fedimint_testing::btc::BitcoinTest;
+use fedimint_testing::client::end_with_reversed_states;
 use fedimint_testing::envs::{FM_TEST_BACKEND_BITCOIN_RPC_KIND_ENV, FM_TEST_USE_REAL_DAEMONS_ENV};
 use fedimint_testing::federation::FederationTest;
 use fedimint_testing::fixtures::Fixtures;
@@ -558,6 +559,52 @@ async fn deposit_progress_reaches_required_when_claimed() -> anyhow::Result<()> 
         .await_num_deposits_by_operation_id(op, 1)
         .await?;
     assert_eq!(wallet_module.deposit_progress(op).await?, vec![]);
+
+    Ok(())
+}
+
+/// The stored states of a withdrawal are sorted by the device's clock. If it
+/// was set back during the withdrawal, they still say how it ended.
+#[tokio::test(flavor = "multi_thread")]
+async fn peg_out_ends_with_states_out_of_order() -> anyhow::Result<()> {
+    skip_if_not_wallet_test_group!("2");
+    let fixtures = fixtures();
+    let fed = fixtures.new_fed_degraded().await;
+    let client = fed.new_client().await;
+    let bitcoin = fixtures.bitcoin();
+    let bitcoin = bitcoin.lock_exclusive().await;
+    info!("Starting test peg_out_ends_with_states_out_of_order");
+
+    let finality_delay = 10;
+    bitcoin.mine_blocks(finality_delay).await;
+    await_consensus_to_catch_up(&client, 1).await?;
+    let (_balance_sub, _) = peg_in(&client, bitcoin.as_ref(), finality_delay, &fed).await?;
+
+    let address = bitcoin.get_new_address().await;
+    let peg_out = bsats(PEG_OUT_AMOUNT_SATS);
+    let wallet_module = client.get_first_module::<WalletClientModule>()?;
+    let invalid_fees = PegOutFees {
+        fee_rate: Feerate { sats_per_kvb: 0 },
+        total_weight: 0,
+    };
+    let fees = wallet_module.get_withdraw_fees(&address, peg_out).await?;
+    for (fees, succeeds) in [(invalid_fees, false), (fees, true)] {
+        let op = wallet_module.withdraw(&address, peg_out, fees, ()).await?;
+        end_with_reversed_states(&client, op).await;
+
+        let updates = wallet_module
+            .subscribe_withdraw_updates(op)
+            .await?
+            .into_stream()
+            .collect::<Vec<_>>()
+            .await;
+        assert_eq!(updates.first(), Some(&WithdrawState::Created));
+        if succeeds {
+            assert_matches!(updates.last(), Some(WithdrawState::Succeeded(_)));
+        } else {
+            assert_matches!(updates.last(), Some(WithdrawState::Failed(_)));
+        }
+    }
 
     Ok(())
 }

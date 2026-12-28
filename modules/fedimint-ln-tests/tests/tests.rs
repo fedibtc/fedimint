@@ -42,6 +42,7 @@ use fedimint_ln_common::{
 use fedimint_ln_server::LightningInit;
 use fedimint_logging::LOG_TEST;
 use fedimint_testing::Gateway;
+use fedimint_testing::client::end_with_reversed_states;
 use fedimint_testing::federation::FederationTest;
 use fedimint_testing::fixtures::Fixtures;
 use fedimint_testing::ln::FakeLightningTest;
@@ -423,6 +424,40 @@ async fn cannot_pay_same_external_invoice_twice() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The stored states of a payment are sorted by the device's clock. If it was
+/// set back during the payment, they still say how the payment ended.
+#[tokio::test(flavor = "multi_thread")]
+async fn external_payment_succeeds_with_states_out_of_order() -> anyhow::Result<()> {
+    let fixtures = fixtures();
+    let fed = fixtures.new_fed_degraded().await;
+    let gw = gateway(&fixtures, &fed).await;
+    let client = fed.new_client().await;
+    client
+        .get_first_module::<DummyClientModule>()?
+        .mock_receive(sats(1000), AmountUnit::BITCOIN)
+        .await;
+
+    let invoice = FakeLightningTest::new().invoice(Amount::from_sats(100), None)?;
+    let payment = pay_invoice(&client, invoice, Some(gw.http_gateway_id().await)).await?;
+    let PayType::Lightning(operation_id) = payment.payment_type else {
+        panic!("Expected lightning payment!");
+    };
+    end_with_reversed_states(&client, operation_id).await;
+
+    let updates = client
+        .get_first_module::<LightningClientModule>()?
+        .subscribe_ln_pay(operation_id)
+        .await?
+        .into_stream()
+        .collect::<Vec<_>>()
+        .await;
+    assert_eq!(updates.first(), Some(&LnPayState::Created));
+    assert_matches!(updates.last(), Some(LnPayState::Success { .. }));
+
+    drop(gw);
+    Ok(())
+}
+
 /// A gateway that claims to have paid every invoice, answering with a preimage
 /// that does not hash to the invoice's payment hash.
 #[derive(Debug)]
@@ -467,21 +502,22 @@ async fn gateway_preimage_not_matching_invoice_is_refunded() -> anyhow::Result<(
     );
     let fed = fixtures.new_fed_degraded().await;
     let gw = gateway(&fixtures, &fed).await;
-    let client = fed.new_client().await;
-    client
-        .get_first_module::<DummyClientModule>()?
-        .mock_receive(sats(1000), AmountUnit::BITCOIN)
-        .await;
-
     let invoice = FakeLightningTest::new().invoice(Amount::from_sats(100), None)?;
-    let OutgoingLightningPayment {
-        payment_type,
-        contract_id: _,
-        fee: _,
-    } = pay_invoice(&client, invoice, Some(gw.http_gateway_id().await)).await?;
-    let PayType::Lightning(operation_id) = payment_type else {
-        panic!("Expected lightning payment!");
-    };
+    let mut payments = vec![];
+    for _ in 0..2 {
+        let client = fed.new_client().await;
+        client
+            .get_first_module::<DummyClientModule>()?
+            .mock_receive(sats(1000), AmountUnit::BITCOIN)
+            .await;
+        let gateway_id = gw.http_gateway_id().await;
+        let payment = pay_invoice(&client, invoice.clone(), Some(gateway_id)).await?;
+        let PayType::Lightning(operation_id) = payment.payment_type else {
+            panic!("Expected lightning payment!");
+        };
+        payments.push((client, operation_id));
+    }
+    let (client, operation_id) = payments.remove(0);
     let mut sub = client
         .get_first_module::<LightningClientModule>()?
         .subscribe_ln_pay(operation_id)
@@ -502,6 +538,18 @@ async fn gateway_preimage_not_matching_invoice_is_refunded() -> anyhow::Result<(
 
     assert_matches!(sub.ok().await?, LnPayState::WaitingForRefund { .. });
     assert_matches!(sub.ok().await?, LnPayState::Refunded { .. });
+
+    // The order of the stored states does not turn the refund into anything else
+    let (client, operation_id) = payments.remove(0);
+    end_with_reversed_states(&client, operation_id).await;
+    let updates = client
+        .get_first_module::<LightningClientModule>()?
+        .subscribe_ln_pay(operation_id)
+        .await?
+        .into_stream()
+        .collect::<Vec<_>>()
+        .await;
+    assert_matches!(updates.last(), Some(LnPayState::Refunded { .. }));
 
     drop(gw);
     Ok(())
