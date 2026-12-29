@@ -1208,7 +1208,7 @@ impl ClientModule for MintClientModule {
             .create_output(
                 dbtx,
                 operation_id,
-                2,
+                CHANGE_NOTES_PER_DENOMINATION,
                 input_amount.saturating_sub(output_amount),
             )
             .await;
@@ -1220,6 +1220,73 @@ impl ClientModule for MintClientModule {
             ),
             outputs,
         ))
+    }
+
+    /// The amounts and fees depend only on how many notes of each denomination
+    /// the wallet has. Creating the inputs and outputs would also check the
+    /// signature of every note and blind every change note, which takes
+    /// seconds in a browser when a search for the maximum asks for many quotes.
+    async fn quote_final_inputs_and_outputs(
+        &self,
+        dbtx: &mut DatabaseTransaction<'_>,
+        _operation_id: OperationId,
+        unit: AmountUnit,
+        mut input_amount: Amount,
+        mut output_amount: Amount,
+    ) -> Result<FeeQuoteRequest, ClientModuleError> {
+        if unit != AmountUnit::BITCOIN {
+            return Err(ClientModuleError::other("Module can only handle Bitcoin"));
+        }
+
+        let fee_consensus = &self.cfg.fee_consensus;
+        let fees = |notes: &TieredCounts| -> Amount {
+            notes
+                .iter()
+                .map(|(amount, count)| fee_consensus.fee(amount) * count as u64)
+                .sum()
+        };
+
+        let counts = self.get_note_counts_by_denomination(dbtx).await;
+        let consolidated = notes_to_consolidate(&counts);
+        let counts = subtract_counts(&counts, &consolidated);
+
+        input_amount += consolidated.total_amount();
+        output_amount += fees(&consolidated);
+
+        // the selection wants the largest notes first
+        let mut notes: Vec<(Amount, ())> = counts
+            .iter()
+            .flat_map(|(amount, count)| std::iter::repeat_n((amount, ()), count))
+            .collect();
+        notes.reverse();
+        let selected = select_notes_from_stream(
+            futures::stream::iter(notes),
+            output_amount.saturating_sub(input_amount),
+            fee_consensus.clone(),
+        )
+        .await?
+        .summary();
+        let counts = subtract_counts(&counts, &selected);
+
+        input_amount += selected.total_amount();
+        output_amount += fees(&selected);
+
+        let change = represent_amount(
+            input_amount.saturating_sub(output_amount),
+            &counts,
+            &self.cfg.tbs_pks,
+            CHANGE_NOTES_PER_DENOMINATION,
+            fee_consensus,
+        );
+
+        Ok(FeeQuoteRequest {
+            input_amount: Amounts::new_bitcoin(
+                consolidated.total_amount() + selected.total_amount(),
+            ),
+            output_amount: Amounts::new_bitcoin(change.total_amount()),
+            input_fee: Amounts::new_bitcoin(fees(&consolidated) + fees(&selected)),
+            output_fee: Amounts::new_bitcoin(fees(&change)),
+        })
     }
 
     async fn await_primary_module_output(
@@ -1768,41 +1835,12 @@ impl MintClientModule {
         &self,
         dbtx: &mut DatabaseTransaction<'_>,
     ) -> Result<Vec<(ClientInput<MintInput>, SpendableNote)>, ValidateNotesError> {
-        /// At how many notes of the same denomination should we try to
-        /// consolidate
-        const MAX_NOTES_PER_TIER_TRIGGER: usize = 8;
-        /// Number of notes per tier to leave after threshold was crossed
-        const MIN_NOTES_PER_TIER: usize = 4;
-        /// Maximum number of notes to consolidate per one tx,
-        /// to limit the size of a transaction produced.
-        const MAX_NOTES_TO_CONSOLIDATE_IN_TX: usize = 20;
-        // it's fine, it's just documentation
-        #[allow(clippy::assertions_on_constants)]
-        {
-            assert!(MIN_NOTES_PER_TIER <= MAX_NOTES_PER_TIER_TRIGGER);
-        }
+        let excessive_counts =
+            notes_to_consolidate(&self.get_note_counts_by_denomination(dbtx).await);
 
-        let counts = self.get_note_counts_by_denomination(dbtx).await;
-
-        let should_consolidate = counts
-            .iter()
-            .any(|(_, count)| MAX_NOTES_PER_TIER_TRIGGER < count);
-
-        if !should_consolidate {
+        if excessive_counts.is_empty() {
             return Ok(vec![]);
         }
-
-        let mut max_count = MAX_NOTES_TO_CONSOLIDATE_IN_TX;
-
-        let excessive_counts: TieredCounts = counts
-            .iter()
-            .map(|(amount, count)| {
-                let take = (count.saturating_sub(MIN_NOTES_PER_TIER)).min(max_count);
-
-                max_count -= take;
-                (amount, take)
-            })
-            .collect();
 
         let (selected_notes, unavailable) = self
             .get_available_notes_by_tier_counts(dbtx, excessive_counts)
@@ -3073,6 +3111,55 @@ impl<Note: Send> NotesSelector<Note> for SelectNotesWithExactAmount {
 
         Ok(notes)
     }
+}
+
+/// How many notes of each denomination a transaction's change should leave in
+/// the wallet, if it is large enough
+const CHANGE_NOTES_PER_DENOMINATION: u16 = 2;
+
+/// How many notes of each denomination the next transaction should consolidate
+fn notes_to_consolidate(counts: &TieredCounts) -> TieredCounts {
+    /// At how many notes of the same denomination should we try to
+    /// consolidate
+    const MAX_NOTES_PER_TIER_TRIGGER: usize = 8;
+    /// Number of notes per tier to leave after threshold was crossed
+    const MIN_NOTES_PER_TIER: usize = 4;
+    /// Maximum number of notes to consolidate per one tx,
+    /// to limit the size of a transaction produced.
+    const MAX_NOTES_TO_CONSOLIDATE_IN_TX: usize = 20;
+    // it's fine, it's just documentation
+    #[allow(clippy::assertions_on_constants)]
+    {
+        assert!(MIN_NOTES_PER_TIER <= MAX_NOTES_PER_TIER_TRIGGER);
+    }
+
+    let should_consolidate = counts
+        .iter()
+        .any(|(_, count)| MAX_NOTES_PER_TIER_TRIGGER < count);
+
+    if !should_consolidate {
+        return TieredCounts::default();
+    }
+
+    let mut max_count = MAX_NOTES_TO_CONSOLIDATE_IN_TX;
+
+    counts
+        .iter()
+        .map(|(amount, count)| {
+            let take = (count.saturating_sub(MIN_NOTES_PER_TIER)).min(max_count);
+
+            max_count -= take;
+            (amount, take)
+        })
+        .collect()
+}
+
+/// `counts` without the notes in `taken`, which must all be in `counts`
+fn subtract_counts(counts: &TieredCounts, taken: &TieredCounts) -> TieredCounts {
+    counts
+        .iter()
+        .map(|(amount, count)| (amount, count - taken.get(amount)))
+        .collect()
 }
 
 // We are using a greedy algorithm to select notes. We start with the largest

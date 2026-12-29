@@ -6,7 +6,7 @@ use bls12_381::G1Affine;
 use fedimint_client::ClientHandleArc;
 use fedimint_client::backup::{ClientBackup, Metadata};
 use fedimint_client::transaction::{
-    ClientInput, ClientInputBundle, ClientOutputBundle, TransactionBuilder,
+    ClientInput, ClientInputBundle, ClientOutputBundle, FeeQuoteRequest, TransactionBuilder,
 };
 use fedimint_client_module::ClientModule;
 use fedimint_client_module::error::{OperationLookupError, TransactionSubmitError};
@@ -288,6 +288,154 @@ async fn send_fee_quote_matches_actual_fee() -> anyhow::Result<()> {
             "iteration {i}: quoted fee {quote:?} != actual fee {actual_fee:?}"
         );
     }
+
+    Ok(())
+}
+
+/// Issues change notes worth up to `amount`, with this many of each
+/// denomination for as long as the amount lasts.
+async fn issue_notes(
+    client: &ClientHandleArc,
+    notes_per_denomination: u16,
+    amount: Amount,
+) -> anyhow::Result<()> {
+    let mint = client.get_first_module::<MintClientModule>()?;
+    let operation_id = OperationId::new_random();
+    let mut dbtx = mint.db.begin_transaction().await;
+    let notes = mint
+        .create_output(
+            &mut dbtx.to_ref_nc(),
+            operation_id,
+            notes_per_denomination,
+            amount,
+        )
+        .await;
+    dbtx.commit_tx().await;
+    let fees = notes.outputs().len() as u64 * 2_000;
+    let input = client
+        .get_first_module::<DummyClientModule>()?
+        .create_input(amount + Amount::from_msats(fees));
+    let tx = TransactionBuilder::new()
+        .with_inputs(input)
+        .with_outputs(mint.client_ctx.make_client_outputs(notes));
+    client
+        .finalize_and_submit_transaction(operation_id, "Issue notes", |_| (), tx)
+        .await?;
+    client.wait_for_all_active_state_machines().await;
+    Ok(())
+}
+
+/// The mint quotes from its note counts alone. The result has to be what
+/// creating the inputs and outputs of the transaction would give.
+#[tokio::test(flavor = "multi_thread")]
+async fn quote_matches_the_inputs_and_outputs_it_stands_for() -> anyhow::Result<()> {
+    let fed = fixtures().new_fed_degraded().await;
+    let client = fed.new_client().await;
+    let mint = client.get_first_module::<MintClientModule>()?;
+
+    let mut compared = 0;
+    let mut consolidated = false;
+    let mut refused = 0;
+    // Each round adds this many notes of every denomination that fits, so that
+    // the wallet is empty, small, and then has tiers that get consolidated.
+    for (notes_per_denomination, issued) in [
+        (0, Amount::ZERO),
+        (1, sats(100)),
+        (3, sats(1_000)),
+        (6, sats(40_000)),
+        (12, sats(5)),
+    ] {
+        if issued != Amount::ZERO {
+            issue_notes(&client, notes_per_denomination, issued).await?;
+        }
+        let balance = client.get_balance_for_btc().await?;
+        let mut db = mint.db.begin_transaction_nc().await;
+        let counts = mint
+            .get_note_counts_by_denomination(&mut db.to_ref_nc())
+            .await;
+        drop(db);
+        consolidated |= counts.iter().any(|(_, count)| 8 < count);
+
+        let outputs = [0, 1, 11, 999, 1_000, 65_536, 546_000]
+            .into_iter()
+            .chain((1..=8).map(|eighth| balance.msats * eighth / 8))
+            .chain([balance.msats.saturating_sub(500), balance.msats + 1])
+            .map(Amount::from_msats);
+        for output in outputs {
+            for input in [
+                Amount::ZERO,
+                Amount::from_msats(5),
+                sats(3),
+                output + sats(2),
+            ] {
+                let mut dbtx = mint.db.begin_transaction_nc().await;
+                let quote = mint
+                    .quote_final_inputs_and_outputs(
+                        &mut dbtx.to_ref_nc(),
+                        OperationId::new_random(),
+                        AmountUnit::BITCOIN,
+                        input,
+                        output,
+                    )
+                    .await;
+                let created = mint
+                    .create_final_inputs_and_outputs(
+                        &mut dbtx.to_ref_nc(),
+                        OperationId::new_random(),
+                        AmountUnit::BITCOIN,
+                        input,
+                        output,
+                    )
+                    .await;
+                dbtx.ignore_uncommitted();
+                compared += 1;
+
+                let case = format!("input {input}, output {output}, notes {counts:?}");
+                match (quote, created) {
+                    (Ok(quote), Ok((inputs, outputs))) => {
+                        let mut expected = FeeQuoteRequest {
+                            input_amount: Amounts::ZERO,
+                            output_amount: Amounts::ZERO,
+                            input_fee: Amounts::ZERO,
+                            output_fee: Amounts::ZERO,
+                        };
+                        for i in inputs.inputs() {
+                            expected.input_amount.checked_add_mut(&i.amounts);
+                            let fee = mint.input_fee(&i.amounts, &i.input);
+                            expected.input_fee.checked_add_mut(&fee.expect("known fee"));
+                        }
+                        for o in outputs.outputs() {
+                            expected.output_amount.checked_add_mut(&o.amounts);
+                            let fee = mint.output_fee(&o.amounts, &o.output);
+                            expected
+                                .output_fee
+                                .checked_add_mut(&fee.expect("known fee"));
+                        }
+                        let parts = |q: &FeeQuoteRequest| {
+                            [
+                                &q.input_amount,
+                                &q.input_fee,
+                                &q.output_amount,
+                                &q.output_fee,
+                            ]
+                            .map(Amounts::get_bitcoin)
+                        };
+                        assert_eq!(parts(&quote), parts(&expected), "{case}");
+                    }
+                    (Err(quote), Err(created)) => {
+                        refused += 1;
+                        assert_eq!(quote.to_string(), created.to_string(), "{case}");
+                    }
+                    (quote, created) => panic!(
+                        "{case}: quoted {:?}, created {:?}",
+                        quote.is_ok(),
+                        created.is_ok()
+                    ),
+                }
+            }
+        }
+    }
+    assert!(consolidated && 0 < refused && refused < compared);
 
     Ok(())
 }
