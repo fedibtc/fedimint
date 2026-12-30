@@ -416,11 +416,15 @@ impl Federation {
             for peer_env_vars in peer_to_env_vars_map.values() {
                 let peer_data_dir = utf8(&peer_env_vars.FM_DATA_DIR);
 
+                // The guardian creates the file and then writes it, so it can be there but
+                // still be empty.
                 let invite_code = poll_simple("awaiting-invite-code", || async {
                     let path = format!("{peer_data_dir}/{invite_code_filename_original}");
-                    tokio::fs::read_to_string(&path)
+                    let invite_code = tokio::fs::read_to_string(&path)
                         .await
-                        .with_context(|| format!("Awaiting invite code file: {path}"))
+                        .with_context(|| format!("Awaiting invite code file: {path}"))?;
+                    InviteCode::from_str(&invite_code)
+                        .with_context(|| format!("Awaiting invite code in {path}"))
                 })
                 .await
                 .context("Awaiting invite code file")?;
@@ -428,7 +432,6 @@ impl Federation {
                 // Test processes give up on this download after about a second and a
                 // half, and on a busy machine the guardians can take longer than that
                 // after DKG until they answer.
-                let invite_code = InviteCode::from_str(&invite_code)?;
                 poll_simple("downloading client config", || async {
                     Ok(download_from_invite_code(&connectors, &invite_code).await?)
                 })
