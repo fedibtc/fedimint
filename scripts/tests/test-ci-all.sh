@@ -22,7 +22,9 @@ export FM_IROH_N0_DISCOVERY_ENABLE=false
 export FM_IROH_PKARR_RESOLVER_ENABLE=false
 export FM_IROH_PKARR_PUBLISHER_ENABLE=false
 
-export RUST_LOG="fm::test=debug,info,${RUST_LOG:-}"
+# devimint says at debug level which command or poll it is in: the last one names
+# what a test that runs into its time limit was waiting for
+export RUST_LOG="fm::test=debug,fm::devimint=debug,info,${RUST_LOG:-}"
 
 # https://stackoverflow.com/a/72183258/134409
 # this hangs in CI (no tty?)
