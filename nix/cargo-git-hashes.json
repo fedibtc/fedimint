@@ -1,0 +1,6 @@
+{
+  "git+https://github.com/fedibtc/AlephBFT?rev=7b1de47ce3d10cf56f44c31929848696f3c880c1#7b1de47ce3d10cf56f44c31929848696f3c880c1": "sha256-5oz7142jKLxv5El+ight2BZBf1VS8yCq8tXe6bhVqGk=",
+  "git+https://github.com/fedibtc/iroh?rev=2fe3f4747107fe8cd9b5bbaa370f4664247b38fa#2fe3f4747107fe8cd9b5bbaa370f4664247b38fa": "sha256-dktJHWiVwBLHV7vbFICQ1mbphlb+hNArOaqVlCThDRM=",
+  "git+https://github.com/fedibtc/iroh?rev=6d3ede14671189d49c7fe3d8f8c4bf6ed8b50422#6d3ede14671189d49c7fe3d8f8c4bf6ed8b50422": "sha256-YHckWy42TMn9Cp9cL8Yb+M+/S3IobSuXn6Hkcxd8K+E=",
+  "git+https://github.com/fedibtc/ldk-node?rev=07b1d283d30d707c02938f278346733247fed76b#07b1d283d30d707c02938f278346733247fed76b": "sha256-yIkB5YuHVZDGNEdiYiWm1ioyT0AJ2EYrB5TDKDrOB1E="
+}

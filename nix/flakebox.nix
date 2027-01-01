@@ -338,6 +338,22 @@ let
     # the build command will be the test
     doCheck = true;
   };
+
+  # The hash of each Git source in Cargo.lock. With it Nix fetches a source once per
+  # machine and keeps it, and without it again in every checkout with an empty cache.
+  cargoGitHashes = lib.importJSON ./cargo-git-hashes.json;
+  checkCargoGitHash =
+    packages: checkout:
+    let
+      inherit (builtins.head packages) source;
+    in
+    if builtins.isString (cargoGitHashes.${source} or null) then
+      checkout
+    else
+      throw ''
+        nix/cargo-git-hashes.json has no hash for ${source}, which is in Cargo.lock.
+        Add it with "" as its hash and build again: Nix then names the right one.
+      '';
 in
 (flakeboxLib.craneMultiBuild { inherit toolchains profiles; }) (
   craneLib':
@@ -348,6 +364,11 @@ in
         // commonArgs
         // {
           src = filterWorkspaceBuildFiles commonSrc;
+          cargoVendorDir = craneLib'.vendorCargoDeps {
+            src = filterWorkspaceBuildFiles commonSrc;
+            outputHashes = cargoGitHashes;
+            overrideVendorGitCheckout = checkCargoGitHash;
+          };
         }
       )).overrideArgs''
         (
